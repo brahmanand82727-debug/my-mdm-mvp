@@ -1,0 +1,17 @@
+# Local Gradle overrides (not committed with secrets)
+*.jks
+*.keystore
+local.properties
+.idea/
+build/
+app/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+backend/test.db
+
+# OS
+.DS_Store

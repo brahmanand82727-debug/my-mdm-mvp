@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">MDM MVP</string>
+    <string name="activate_admin">Activate Device Admin</string>
+    <string name="lock_now">Lock now</string>
+    <string name="show_status">Refresh status</string>
+    <string name="check_update">Check for update</string>
+    <string name="no_update">Up to date</string>
+    <string name="update_available">Update available</string>
+    <string name="install_prompt">Confirm installation to update the MDM client.</string>
+    <string name="install_unknown">Allow installing unknown apps to update.</string>
+    <string name="status_locked">Device is locked</string>
+    <string name="status_unlocked">Device is unlocked</string>
+    <string name="activate_admin">Activate Device Admin</string>
+</resources>
