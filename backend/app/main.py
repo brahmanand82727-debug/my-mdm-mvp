@@ -12,6 +12,7 @@ executes them via FCM (signed JSON) or a polling sync. No SMS parsing.
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import sqlite3
@@ -31,7 +32,7 @@ from .security import create_access_token, decode_token, hash_password, verify_p
 from .scheduler import CronError, next_run
 from .telegram import router as telegram_router
 
-ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS"}
+ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"}
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
@@ -82,7 +83,7 @@ class RegisterResponse(BaseModel):
 
 
 class CommandRequest(BaseModel):
-    command: Literal["LOCK", "UNLOCK", "STATUS"]
+    command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"]
 
 
 class CommandResponse(BaseModel):
@@ -237,11 +238,101 @@ def report_command_result(
     return {"command_id": command_id, "status": req.status}
 
 
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Device data uploads (live location, usage stats) — authenticated by device JWT.
+# Telegram reads the latest stored value via admin endpoints.
+# ---------------------------------------------------------------------------
+class LocationPayload(BaseModel):
+    lat: float
+    lng: float
+    accuracy: float | None = None
+    timestamp: str | None = None
+
+
+class UsagePayload(BaseModel):
+    # top apps: [{package, foreground_ms}]
+    apps: list[dict]
+    note: str | None = None
+
+
+def _upsert_device_data(device_id: str, kind: str, payload: dict) -> None:
+    db = get_db()
+    db.execute(
+        "INSERT INTO device_data (device_id, kind, payload, updated_at) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(device_id, kind) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+        (device_id, kind, json.dumps(payload), datetime.now(timezone.utc).isoformat()),
+    )
+    db.commit()
+
+
+@app.post("/device/location", status_code=200)
+def upload_location(req: LocationPayload, _device: dict = Depends(device_dep)):
+    _upsert_device_data(_device["sub"], "location", req.model_dump())
+    return {"ok": True}
+
+
+@app.get("/device/location")
+def my_location(_device: dict = Depends(device_dep)):
+    db = get_db()
+    row = db.execute(
+        "SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='location'",
+        (_device["sub"],),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no location reported yet")
+    return {"device_id": _device["sub"], "updated_at": row["updated_at"], **json.loads(row["payload"])}
+
+
+@app.post("/device/usage", status_code=200)
+def upload_usage(req: UsagePayload, _device: dict = Depends(device_dep)):
+    _upsert_device_data(_device["sub"], "usage", {"apps": req.apps, "note": req.note})
+    return {"ok": True}
+
+
+@app.get("/device/usage")
+def my_usage(_device: dict = Depends(device_dep)):
+    db = get_db()
+    row = db.execute(
+        "SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='usage'",
+        (_device["sub"],),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no usage reported yet")
+    return {"device_id": _device["sub"], "updated_at": row["updated_at"], **json.loads(row["payload"])}
+
+
+# ---------------------------------------------------------------------------
+# Admin reads of device data (for Telegram /location, /usage)
+# ---------------------------------------------------------------------------
+@app.get("/admin/devices/{device_id}/location")
+def admin_location(device_id: str, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    row = db.execute(
+        "SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='location'",
+        (device_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no location reported yet")
+    return {"device_id": device_id, "updated_at": row["updated_at"], **json.loads(row["payload"])}
+
+
+@app.get("/admin/devices/{device_id}/usage")
+def admin_usage(device_id: str, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    row = db.execute(
+        "SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='usage'",
+        (device_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no usage reported yet")
+    return {"device_id": device_id, "updated_at": row["updated_at"], **json.loads(row["payload"])}
+
+
+# ---------------------------------------------------------------------------
 # Scheduled commands (day/time based LOCK / UNLOCK / STATUS)
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
 class ScheduleRequest(BaseModel):
-    command: Literal["LOCK", "UNLOCK", "STATUS"]
+    command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"]
     cron: str = Field(min_length=9, max_length=100,
                       description="5-field cron: minute hour dom month dow (UTC)")
 
