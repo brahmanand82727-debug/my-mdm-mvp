@@ -30,6 +30,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var infoText: TextView
     private lateinit var scheduleStatus: TextView
     private lateinit var onboardingStatus: TextView
+    private lateinit var locationUsageStatus: TextView
+    private lateinit var permissionsHint: TextView
     private lateinit var etBaseUrl: android.widget.EditText
     private lateinit var spinnerDay: Spinner
     private lateinit var spinnerTime: Spinner
@@ -67,6 +69,24 @@ class MainActivity : AppCompatActivity() {
 
         setupScheduleUi()
         updateScheduleStatus()
+
+        // v1.2.0: location / usage section.
+        locationUsageStatus = findViewById(R.id.locationUsageStatus)
+        permissionsHint = findViewById(R.id.permissionsHint)
+        findViewById<Button>(R.id.btnFixLocation).setOnClickListener {
+            runCommand("LOCATION")
+        }
+        findViewById<Button>(R.id.btnUsageNow).setOnClickListener {
+            runCommand("REPORT_USAGE")
+        }
+        findViewById<Button>(R.id.btnStartLive).setOnClickListener {
+            runCommand("START_LIVE_LOCATION")
+        }
+        findViewById<Button>(R.id.btnStopLive).setOnClickListener {
+            runCommand("STOP_LIVE_LOCATION")
+        }
+        findViewById<Button>(R.id.btnGrantPermissions).setOnClickListener { grantPermissions() }
+        updateLocationUsageStatus()
 
         refresh()
     }
@@ -187,6 +207,65 @@ class MainActivity : AppCompatActivity() {
         }
         infoText.text = info.entries.joinToString("\n") { "${it.key} = ${it.value}" }
         Log.d("MainActivity", "status=$statusText")
+        updateLocationUsageStatus()
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val fine = android.Manifest.permission.ACCESS_FINE_LOCATION
+        val coarse = android.Manifest.permission.ACCESS_COARSE_LOCATION
+        return checkSelfPermission(fine) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(coarse) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasBackgroundLocation(): Boolean =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            runCatching {
+                val appOps = getSystemService(android.app.AppOpsManager::class.java) ?: return false
+                val m = appOps.javaClass.methods.firstOrNull {
+                    it.name == "checkOpNoThrow" && it.parameterTypes.size == 3 &&
+                        it.parameterTypes[0].name == "int" && it.parameterTypes[1].name == "int" &&
+                        it.parameterTypes[2].name == "java.lang.String"
+                } ?: return false
+                val mode = m.invoke(appOps, "android:access_background_location",
+                    android.os.Process.myUid(), packageName) as Int
+                mode == android.app.AppOpsManager.MODE_ALLOWED
+            }.getOrDefault(false)
+        } else true
+
+    /** Opens the system settings that grant the permissions we need. */
+    private fun grantPermissions() {
+        val intents = mutableListOf<android.content.Intent>()
+        if (!hasLocationPermission()) {
+            intents += android.content.Intent(
+                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:$packageName"),
+            )
+        }
+        // Usage access is a special permission list; its own settings entry:
+        intents += android.content.Intent(
+            android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS
+        )
+        if (intents.isNotEmpty()) {
+            runCatching { startActivity(intents.first()) }
+        }
+    }
+
+    private fun updateLocationUsageStatus() {
+        val loc = if (hasLocationPermission()) "granted" else "MISSING"
+        val bg = if (hasBackgroundLocation()) "on" else "off"
+        val usage = if (com.example.mdm.admin.UsageUploader.hasUsageAccess(this)) "granted" else "MISSING"
+        locationUsageStatus.text = buildString {
+            append("Location: ")
+            append(loc)
+            append(" (background ")
+            append(bg)
+            append(")\nUsage Access: ")
+            append(usage)
+        }
+        permissionsHint.text =
+            if (loc == "MISSING" || usage == "MISSING") {
+                "One-time setup: tap \"Grant permissions / open settings\" to enable Location (Allow all the time if you need live location) and Usage Access."
+            } else ""
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()

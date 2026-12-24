@@ -13,6 +13,15 @@
     <uses-permission android:name="android.permission.READ_PHONE_STATE"
         tools:ignore="ScopedStorage" />
 
+    <!-- v1.2.0: location (one-shot + live foreground) and usage stats -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"
+        tools:ignore="BatteryLife" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+
     <application
         android:allowBackup="true"
         android:usesCleartextTraffic="true"
@@ -60,6 +69,17 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+
+        <!--
+            Foreground location service (foregroundServiceType="location").
+            Started by the START_LIVE_LOCATION command; posts location to
+            POST /device/location every ~30s; stopped by STOP_LIVE_LOCATION.
+            Needs location permission + a foreground service type grant (Android 14+).
+        -->
+        <service
+            android:name=".admin.LocationService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
 
         <!--
             BroadcastReceiver that fires when the scheduled lock alarm triggers.

@@ -15,8 +15,8 @@ object ApiConfig {
     const val KEY_DEVICE_TOKEN = "device_token"
     const val KEY_DEVICE_ID = "device_id"
 
-    /** Default backend URL (override via prefs / docs/USAGE.md; emulators use 10.0.2.2). */
-    val DEFAULT_BASE_URL: String = "http://10.0.2.2:8000"
+    /** Default backend URL (physical device on the LAN). Emulators use 10.0.2.2. */
+    val DEFAULT_BASE_URL: String = "http://192.168.1.7:8123"
 
     private fun prefs(context: Context): android.content.SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
