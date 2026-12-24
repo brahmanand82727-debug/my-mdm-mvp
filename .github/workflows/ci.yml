@@ -74,6 +74,10 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon testDebugUnitTest
 
+      - name: Check APK versionCode matches versionName mapping
+        working-directory: android
+        run: ../scripts/check_version.sh app/build/outputs/apk/debug/app-debug.apk
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
