@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from .db import init_db, get_db
 from .security import create_access_token, decode_token, hash_password, verify_password
 from .scheduler import CronError, next_run
+from .telegram import router as telegram_router
 
 ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS"}
 
@@ -39,6 +40,8 @@ app.add_middleware(
 )
 
 init_db()
+
+app.include_router(telegram_router)
 
 
 # --------------------------------------------------------------------------- #

@@ -1,0 +1,315 @@
+"""Telegram Bot command interface for the MDM backend (zero-cost remote control).
+
+Configuration (environment only -- never hardcoded, never bundled in the APK):
+  TELEGRAM_BOT_TOKEN        Bot token from @BotFather
+  ALLOWED_TELEGRAM_USER_IDS Comma-separated Telegram user IDs allowed to drive the MDM
+  TELEGRAM_WEBHOOK_SECRET   Optional shared secret appended as ?secret= for webhook validation
+  MDM_ADMIN_JWT_SECRET      (existing) used to mint the admin token for internal calls
+
+Public endpoints:
+  POST /telegram/webhook    Telegram sends updates here (validates secret if configured)
+
+Commands (two-way, replies sent back to the chat):
+  /devices                    list registered devices
+  /status                     status for the most recent device (or ?device=<id>)
+  /lock <device|all>          queue LOCK for one device id/name, or all devices
+  /schedule <day> <HH:MM>     create a daily LOCK schedule for the last/active device
+  /clear_schedule <device>    delete schedules for a device
+
+The bot talks to the existing admin endpoints using a short-lived admin JWT minted
+with the same MDM_ADMIN_JWT_SECRET. Only allow-listed Telegram users may invoke it.
+"""
+from __future__ import annotations
+
+import os
+import re
+
+import httpx
+from fastapi import APIRouter, Header, HTTPException, Request
+from pydantic import BaseModel
+
+from .db import get_db
+from .security import create_access_token
+
+router = APIRouter(tags=["telegram"])
+
+_TELEGRAM_API = "https://api.telegram.org"
+
+# Command -> allowed action mapping (strict allow-list, mirrors backend)
+ALLOWED_COMMANDS = {"/devices", "/status", "/lock", "/schedule", "/clear_schedule"}
+
+DAY_TO_DOW = {
+    "sun": 0, "sunday": 0,
+    "mon": 1, "monday": 1,
+    "tue": 2, "tue": 2, "tues": 2, "tuesday": 2,
+    "wed": 3, "wednesday": 3,
+    "thu": 4, "thur": 4, "thurs": 4, "thursday": 4,
+    "fri": 5, "friday": 5,
+    "sat": 6, "saturday": 6,
+}
+
+
+def _allowed_ids() -> set[int]:
+    raw = os.environ.get("ALLOWED_TELEGRAM_USER_IDS", "")
+    ids: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
+
+
+def _bot_token() -> str:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        raise HTTPException(503, "TELEGRAM_BOT_TOKEN not configured")
+    return token
+
+
+def _webhook_secret() -> str:
+    return os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+
+
+def _admin_token() -> str:
+    # Short-lived admin token for internal calls; secret comes from env.
+    return create_access_token(subject="telegram-bot", scope="admin", ttl_minutes=15)
+
+
+def _api_headers() -> dict:
+    return {"Authorization": f"Bearer {_admin_token()}"}
+
+
+def _send_message(chat_id: int, text: str) -> None:
+    token = _bot_token()
+    url = f"{_TELEGRAM_API}/bot{token}/sendMessage"
+    try:
+        httpx.post(url, json={"chat_id": chat_id, "text": text[:4000]}, timeout=10)
+    except httpx.HTTPError as exc:  # pragma: no cover - network best-effort
+        print(f"telegram sendMessage failed: {exc}")
+
+
+def _resolve_device(device_query: str | None) -> str | None:
+    """Resolve a device by id or name substring. Returns device_id or None."""
+    db = get_db()
+    rows = db.execute("SELECT device_id, device_name FROM devices ORDER BY last_seen DESC").fetchall()
+    if not rows:
+        return None
+    if not device_query or device_query.strip().lower() in ("last", "latest", "me"):
+        return rows[0]["device_id"]
+    q = device_query.strip().lower()
+    for r in rows:
+        if r["device_id"] == device_query.strip():
+            return r["device_id"]
+    for r in rows:
+        if q in r["device_name"].lower():
+            return r["device_id"]
+    return None
+
+
+def _all_devices() -> list[dict]:
+    db = get_db()
+    return [dict(r) for r in db.execute(
+        "SELECT device_id, device_name, status, last_seen FROM devices ORDER BY last_seen DESC"
+    )]
+
+
+def _cron_from(day: str, hhmm: str) -> str:
+    dow = DAY_TO_DOW.get(day.lower())
+    if dow is None:
+        raise ValueError(f"unknown day: {day}")
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", hhmm.strip())
+    if not m:
+        raise ValueError("time must be HH:MM (24h)")
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("time out of range")
+    # daily schedule at that minute/hour for the given weekday: minute hour * * dow
+    return f"{minute} {hour} * * {dow}"
+
+
+def _handle_command(chat_id: int, text: str) -> None:
+    text = (text or "").strip()
+    if not text.startswith("/"):
+        _send_message(chat_id, "Unknown command. Use /devices, /status, /lock, /schedule, /clear_schedule.")
+        return
+    parts = text.split()
+    cmd = parts[0].lower()
+    if cmd not in ALLOWED_COMMANDS:
+        _send_message(chat_id, f"Not allowed: {cmd}. Allowed: {', '.join(sorted(ALLOWED_COMMANDS))}")
+        return
+
+    try:
+        if cmd == "/devices":
+            devices = _all_devices()
+            if not devices:
+                _send_message(chat_id, "No devices registered.")
+                return
+            lines = ["Devices:"]
+            for d in devices:
+                lines.append(f"- {d['device_name']} ({d['device_id']}) status={d['status']}")
+            _send_message(chat_id, "\n".join(lines))
+
+        elif cmd == "/status":
+            query = parts[1] if len(parts) > 1 else None
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "No device found.")
+                return
+            db = get_db()
+            dev = db.execute("SELECT * FROM devices WHERE device_id=?", (did,)).fetchone()
+            pending = db.execute(
+                "SELECT COUNT(*) c FROM commands WHERE device_id=? AND status='queued'", (did,)
+            ).fetchone()["c"]
+            last_cmd = db.execute(
+                "SELECT command, status, created_at FROM commands WHERE device_id=? ORDER BY created_at DESC LIMIT 1",
+                (did,),
+            ).fetchone()
+            sched = db.execute(
+                "SELECT COUNT(*) c FROM schedules WHERE device_id=? AND enabled=1", (did,)
+            ).fetchone()["c"]
+            msg = (
+                f"Device: {dev['device_name']} ({did})\n"
+                f"Status: {dev['status']}\n"
+                f"Last seen: {dev['last_seen']}\n"
+                f"Queued commands: {pending}\n"
+                f"Active schedules: {sched}"
+            )
+            if last_cmd:
+                msg += f"\nLast command: {last_cmd['command']} -> {last_cmd['status']} ({last_cmd['created_at']})"
+            _send_message(chat_id, msg)
+
+        elif cmd == "/lock":
+            target = parts[1].lower() if len(parts) > 1 else "all"
+            if target == "all":
+                devices = _all_devices()
+                if not devices:
+                    _send_message(chat_id, "No devices.")
+                    return
+                sent = 0
+                for d in devices:
+                    _queue(d["device_id"], "LOCK", chat_id)
+                    sent += 1
+                _send_message(chat_id, f"LOCK queued for {sent} device(s).")
+            else:
+                did = _resolve_device(target)
+                if did is None:
+                    _send_message(chat_id, f"Device not found: {target}")
+                    return
+                _queue(did, "LOCK", chat_id)
+
+        elif cmd == "/schedule":
+            # /schedule <day> <HH:MM> [device]
+            if len(parts) < 3:
+                _send_message(chat_id, "Usage: /schedule <day> <HH:MM> [device]")
+                return
+            day, hhmm = parts[1], parts[2]
+            query = parts[3] if len(parts) > 3 else None
+            try:
+                cron = _cron_from(day, hhmm)
+            except ValueError as exc:
+                _send_message(chat_id, f"Invalid schedule: {exc}")
+                return
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "Device not found.")
+                return
+            _create_schedule(did, cron, chat_id)
+
+        elif cmd == "/clear_schedule":
+            query = parts[1] if len(parts) > 1 else None
+            if query is None:
+                _send_message(chat_id, "Usage: /clear_schedule <device>")
+                return
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "Device not found.")
+                return
+            db = get_db()
+            cur = db.execute("DELETE FROM schedules WHERE device_id=? AND enabled=1", (did,))
+            db.commit()
+            _send_message(chat_id, f"Cleared {cur.rowcount} active schedule(s) for device {did}.")
+
+    except Exception as exc:  # pragma: no cover - defensive
+        _send_message(chat_id, f"Error: {exc}")
+
+
+def _queue(device_id: str, command: str, chat_id: int) -> None:
+    token = _admin_token()
+    try:
+        r = httpx.post(
+            f"{os.environ.get('MDM_BASE_URL', 'http://localhost:8000')}/admin/devices/{device_id}/commands",
+            json={"command": command},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        r.raise_for_status()
+    except Exception as exc:
+        _send_message(chat_id, f"Failed to queue {command} for {device_id}: {exc}")
+
+
+def _create_schedule(device_id: str, cron: str, chat_id: int) -> None:
+    token = _admin_token()
+    try:
+        r = httpx.post(
+            f"{os.environ.get('MDM_BASE_URL', 'http://localhost:8000')}/admin/devices/{device_id}/schedules",
+            json={"command": "LOCK", "cron": cron},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if r.status_code >= 400:
+            _send_message(chat_id, f"Schedule rejected ({r.status_code}): {r.text[:300]}")
+            return
+        data = r.json()
+        _send_message(chat_id, f"Schedule created: LOCK daily at cron '{cron}' for {device_id}. next={data.get('next_run')}")
+    except Exception as exc:
+        _send_message(chat_id, f"Failed to create schedule: {exc}")
+
+
+class _TelegramUpdate(BaseModel):
+    update_id: int
+    message: dict | None = None
+
+
+@router.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+):
+    """Receive a Telegram update. Validates the optional secret, allowlists the
+    sender, and replies with the command result."""
+    secret = _webhook_secret()
+    if secret:
+        # Telegram sends the secret in a dedicated header for secret-token webhooks.
+        if x_telegram_bot_api_secret_token != secret:
+            raise HTTPException(403, "invalid webhook secret")
+
+    body = await request.json()
+    update = _TelegramUpdate(**body) if body else None
+    if update is None or not update.message:
+        return {"ok": True}  # ignore non-message updates (edits, etc.)
+
+    msg = update.message
+    chat = msg.get("chat", {})
+    user = msg.get("from", {})
+    chat_id = chat.get("id")
+    user_id = user.get("id")
+    text = msg.get("text", "")
+
+    if chat_id is None or user_id is None:
+        return {"ok": True}
+    if user_id not in _allowed_ids():
+        # Do not leak existence: reply minimally and log.
+        print(f"telegram: rejected unauthorized user_id={user_id}")
+        _send_message(chat_id, "Not authorized.")
+        return {"ok": True}
+
+    _handle_command(chat_id, text)
+    return {"ok": True}
+
+
+def assert_configured_for_tests() -> None:
+    """Kept for tests/ops checks; not called at import (so tests can run w/o creds)."""
+    if not _bot_token():
+        raise RuntimeError("TELEGRAM_BOT_TOKEN not set")
+    if not _allowed_ids():
+        raise RuntimeError("ALLOWED_TELEGRAM_USER_IDS not set")
