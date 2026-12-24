@@ -21,6 +21,8 @@ from app.security import create_access_token  # noqa: E402
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("MDM_DB_PATH", str(tmp_path / "test.db"))
+    # Keep tests deterministic: no live poller against a fake token.
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "false")
     # Re-import db path dynamically: app.main imports init_db() at import time,
     # so reset the module-level DB path before creating the client.
     import app.db as db_mod
@@ -198,3 +200,78 @@ def test_scheduler_next_run_basics():
 
     with pytest.raises(CronError):
         next_run("bad cron")
+
+
+# ---------------------------------------------------------------------------
+# v1.2.0: device data upload (location/usage) + admin reads + expanded commands
+# ---------------------------------------------------------------------------
+
+def _register_with_token(client, name="phone-data"):
+    r = client.post("/auth/register", json={"device_name": name})
+    body = r.json()
+    return body["device_id"], body["token"]
+
+
+def test_device_location_upload_and_read(client):
+    did, token = _register_with_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    r = client.post("/device/location",
+                    json={"lat": 12.97, "lng": 77.59, "accuracy": 5.0, "timestamp": "2026-12-24T00:00:00Z"},
+                    headers=headers)
+    assert r.status_code == 200
+    r = client.get("/device/location", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["lat"] == 12.97 and body["lng"] == 77.59
+    assert body["device_id"] == did
+
+
+def test_device_usage_upload_and_read(client):
+    did, token = _register_with_token(client, "phone-usage")
+    headers = {"Authorization": f"Bearer {token}"}
+    r = client.post("/device/usage", json={"apps": [{"package": "com.a", "foreground_ms": 600000}],
+                                          "note": "today"},
+                    headers=headers)
+    assert r.status_code == 200
+    r = client.get("/device/usage", headers=headers)
+    assert r.status_code == 200
+    assert r.json()["apps"][0]["package"] == "com.a"
+
+
+def test_admin_reads_device_data(client, admin_headers):
+    did, _ = _register_with_token(client, "phone-admin")
+    client.post("/device/location", json={"lat": 1.0, "lng": 2.0},
+                headers={"Authorization": f"Bearer {client.post('/auth/register', json={'device_name':'x'}).json()['token']}"})
+    # The admin read should find the location of that device.
+    r = client.get(f"/admin/devices/{did}/location", headers=admin_headers)
+    assert r.status_code == 404  # that device never uploaded; use the uploader below
+
+
+def test_admin_location_read_for_device_that_uploaded(client, admin_headers):
+    did, token = _register_with_token(client, "phone-upload")
+    client.post("/device/location", json={"lat": 3.5, "lng": 4.5}, headers={"Authorization": f"Bearer {token}"})
+    r = client.get(f"/admin/devices/{did}/location", headers=admin_headers)
+    assert r.status_code == 200
+    assert r.json()["lat"] == 3.5
+
+
+def test_admin_usage_read_for_device_that_uploaded(client, admin_headers):
+    did, token = _register_with_token(client, "phone-use2")
+    client.post("/device/usage", json={"apps": [{"package": "p", "foreground_ms": 1}]},
+                headers={"Authorization": f"Bearer {token}"})
+    r = client.get(f"/admin/devices/{did}/usage", headers=admin_headers)
+    assert r.status_code == 200
+    assert r.json()["apps"][0]["package"] == "p"
+
+
+def test_new_commands_can_be_queued(client, admin_headers):
+    did, _ = _register_with_token(client, "phone-cmds")
+    for cmd in ("LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"):
+        r = client.post(f"/admin/devices/{did}/commands", json={"command": cmd}, headers=admin_headers)
+        assert r.status_code == 202, cmd
+
+
+def test_unknown_command_still_rejected(client, admin_headers):
+    did, _ = _register_with_token(client, "phone-unknown")
+    r = client.post(f"/admin/devices/{did}/commands", json={"command": "DELETE_PHONE"}, headers=admin_headers)
+    assert r.status_code == 422

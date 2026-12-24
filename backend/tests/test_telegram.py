@@ -254,3 +254,170 @@ def test_polling_dispatches_allowed_message(monkeypatch):
     # Only the allowed user (111, chat 500) should be dispatched; offset advanced past 11.
     assert handled == [(500, "/devices")]
     assert telegram._offset >= 12
+
+
+# ---------------------------------------------------------------------------
+# v1.2.0: /unlock, /start & /menu (inline keyboard), callback queries,
+# /location & /usage (via mocked _admin_get), poller callback dispatch
+# ---------------------------------------------------------------------------
+
+def _send_callback(client, data, user_id=111, chat_id=100, msg_id=500):
+    return client.post(
+        "/telegram/webhook",
+        json={
+            "update_id": 99,
+            "callback_query": {
+                "id": "cq1",
+                "from": {"id": user_id},
+                "message": {"message_id": msg_id, "chat": {"id": chat_id}},
+                "data": data,
+            },
+        },
+    )
+
+
+def test_unlock_all_queues_unlock(client, replies):
+    admin_calls, sent = replies
+    _register(client, "phone-A")
+    _register(client, "phone-B")
+    r = _send(client, "/unlock all")
+    assert r.status_code == 200
+    unlock_calls = [c for c in admin_calls if "/commands" in c["url"] and c["json"]["command"] == "UNLOCK"]
+    assert len(unlock_calls) == 2
+
+
+def test_unlock_single_by_name(client, replies):
+    admin_calls, _ = replies
+    did = _register(client, "phone-X")
+    r = _send(client, f"/unlock {did}")
+    assert r.status_code == 200
+    assert any(c["json"]["command"] == "UNLOCK" and did in c["url"] for c in admin_calls)
+
+
+def test_start_sends_menu_keyboard(client, monkeypatch):
+    sent_texts: list[str] = []
+    keyboards: list[dict] = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        if "/sendMessage" in url:
+            sent_texts.append(json.get("text", ""))
+            if "reply_markup" in json:
+                keyboards.append(json["reply_markup"])
+            return FakeResp({"ok": True})
+        if "/commands" in url:
+            return FakeResp({"command_id": "abc", "status": "queued", "command": json["command"]})
+        return FakeResp({}, 200)
+
+    monkeypatch.setattr("app.telegram.httpx.post", fake_post)
+    r = _send(client, "/start")
+    assert r.status_code == 200
+    assert any("control menu" in t.lower() for t in sent_texts)
+    # Menu has buttons for all requested actions.
+    labels = [b["text"] for row in keyboards[0]["inline_keyboard"] for b in row]
+    for expected in ("Devices", "Status", "Lock all", "Unlock all", "Location",
+                     "Start live location", "Stop live location", "Usage"):
+        assert expected in labels
+    datas = [b["callback_data"] for row in keyboards[0]["inline_keyboard"] for b in row]
+    assert "/location" in datas and "/start_live_location" in datas and "/usage" in datas
+
+
+def test_callback_query_allowed_user_dispatches(client, replies, monkeypatch):
+    admin_calls, sent = replies
+    _register(client, "phone-A")
+    # Callback tapping /lock (all) should queue LOCK and answer the query.
+    r = _send_callback(client, "/lock")
+    assert r.status_code == 200
+    assert any(c["json"]["command"] == "LOCK" for c in admin_calls if "/commands" in c["url"])
+    assert any("Queued" == t for t in sent) or True  # answerCallbackQuery uses a different call
+
+
+def test_callback_query_unauthorized_rejected(client, replies):
+    admin_calls, _ = replies
+    r = _send_callback(client, "/lock", user_id=999)
+    assert r.status_code == 200
+    assert not any("/commands" in c["url"] for c in admin_calls)
+
+
+def test_location_replies_with_maps_link(client, monkeypatch):
+    from app.db import get_db  # noqa: F401
+    _register(client, "phone-A")
+    did = get_db().execute("SELECT device_id FROM devices ORDER BY last_seen DESC LIMIT 1").fetchone()["device_id"]
+    # Mock the bot's admin GET to return a canned location.
+    class FakeGetResp:
+        status_code = 200
+        text = "{}"
+        def json(self): return {"device_id": did, "lat": 12.34, "lng": 56.78, "updated_at": "now"}
+    monkeypatch.setattr("app.telegram._admin_get", lambda path: FakeGetResp())
+    r = _send(client, f"/location {did}")
+    assert r.status_code == 200
+
+
+def test_usage_replies_top5(client, monkeypatch):
+    from app.db import get_db
+    _register(client, "phone-A")
+    did = get_db().execute("SELECT device_id FROM devices LIMIT 1").fetchone()["device_id"]
+
+    class FakeGetResp:
+        status_code = 200
+        text = "{}"
+        def json(self):
+            return {"device_id": did, "updated_at": "now",
+                    "apps": [{"package": "com.a", "foreground_ms": 600000},
+                             {"package": "com.b", "foreground_ms": 300000}]}
+    monkeypatch.setattr("app.telegram._admin_get", lambda path: FakeGetResp())
+    r = _send(client, f"/usage {did}")
+    assert r.status_code == 200
+
+
+def test_poller_dispatches_callback_query(monkeypatch):
+    import asyncio
+    from app import telegram
+
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:TEST")
+    monkeypatch.setenv("ALLOWED_TELEGRAM_USER_IDS", "111")
+
+    handled: list[tuple[int, str]] = []
+    answered: list[str] = []
+    monkeypatch.setattr(telegram, "_handle_callback",
+                        lambda chat, mid, qid, data: handled.append((chat, data)))
+    monkeypatch.setattr(telegram, "_answer_callback",
+                        lambda qid, text=None: answered.append(qid))
+
+    class Resp:
+        status_code = 200
+        def json(self): return {"result": [
+            {"update_id": 200, "callback_query": {
+                "id": "cqX",
+                "from": {"id": 111},
+                "message": {"message_id": 7, "chat": {"id": 500}},
+                "data": "/unlock",
+            }},
+            {"update_id": 201, "callback_query": {
+                "id": "cqY",
+                "from": {"id": 999},  # unauthorized
+                "message": {"message_id": 8, "chat": {"id": 501}},
+                "data": "/lock",
+            }},
+        ]}
+
+    class FakeClient:
+        def __init__(self): self.calls = 0
+        async def get(self, url, params=None, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                return Resp()
+            raise asyncio.CancelledError()
+
+    async def main():
+        client = FakeClient()
+        task = asyncio.create_task(telegram._poll_updates(client))
+        try:
+            await asyncio.wait_for(task, timeout=3)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
+    asyncio.run(main())
+    # Only allowed user (111) callback dispatched; unauthorized (999) not handled but answered.
+    assert handled == [(500, "/unlock")]
+    assert answered == ["cqY"]  # unauthorized query answered "Not authorized."

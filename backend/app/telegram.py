@@ -38,7 +38,7 @@ router = APIRouter(tags=["telegram"])
 _TELEGRAM_API = "https://api.telegram.org"
 
 # Command -> allowed action mapping (strict allow-list, mirrors backend)
-ALLOWED_COMMANDS = {"/devices", "/status", "/lock", "/schedule", "/clear_schedule"}
+ALLOWED_COMMANDS = {"/devices", "/status", "/lock", "/unlock", "/schedule", "/clear_schedule", "/start", "/menu", "/location", "/start_live_location", "/stop_live_location", "/usage", "/help"}
 
 DAY_TO_DOW = {
     "sun": 0, "sunday": 0,
@@ -86,13 +86,76 @@ def _api_headers() -> dict:
     return {"Authorization": f"Bearer {_admin_token()}"}
 
 
+def _self_base() -> str:
+    # Where the Telegram bot should call to reach THIS backend (not an unrelated
+    # app on :8000). Defaults to the backend's own LAN/loopback port.
+    return os.environ.get("MDM_SELF_BASE_URL", "http://127.0.0.1:8123").rstrip("/")
+
+
+def _admin_get(path: str) -> httpx.Response:
+    return httpx.get(f"{_self_base()}{path}", headers=_api_headers(), timeout=10)
+
+
 def _send_message(chat_id: int, text: str) -> None:
-    token = _bot_token()
-    url = f"{_TELEGRAM_API}/bot{token}/sendMessage"
+    """Best-effort send; logs failures without leaking secrets."""
+    url = f"{_TELEGRAM_API}/bot{_bot_token()}/sendMessage"
     try:
-        httpx.post(url, json={"chat_id": chat_id, "text": text[:4000]}, timeout=10)
-    except httpx.HTTPError as exc:  # pragma: no cover - network best-effort
+        httpx.post(url, json={"chat_id": chat_id, "text": text}, timeout=10)
+    except Exception as exc:  # pragma: no cover - network best-effort
         print(f"telegram sendMessage failed: {exc}")
+
+
+_MENU_KB = {
+    "inline_keyboard": [
+        [{"text": "Devices", "callback_data": "/devices"}],
+        [{"text": "Status", "callback_data": "/status"}],
+        [{"text": "Lock all", "callback_data": "/lock"}],
+        [{"text": "Unlock all", "callback_data": "/unlock"}],
+        [{"text": "Location", "callback_data": "/location"}],
+        [{"text": "Start live location", "callback_data": "/start_live_location"}],
+        [{"text": "Stop live location", "callback_data": "/stop_live_location"}],
+        [{"text": "Usage", "callback_data": "/usage"}],
+    ]
+}
+
+
+def _send_menu(chat_id: int) -> None:
+    url = f"{_TELEGRAM_API}/bot{_bot_token()}/sendMessage"
+    try:
+        httpx.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": "MDM control menu. Pick an action. For device-specific actions, reply with the device id after the button command, e.g. /lock <device>.",
+                "reply_markup": _MENU_KB,
+            },
+            timeout=10,
+        )
+    except Exception as exc:  # pragma: no cover - network best-effort
+        print(f"telegram sendMessage(menu) failed: {exc}")
+
+
+def _answer_callback(query_id: str, text: str | None = None) -> None:
+    url = f"{_TELEGRAM_API}/bot{_bot_token()}/answerCallbackQuery"
+    payload: dict = {"callback_query_id": query_id}
+    if text:
+        payload["text"] = text
+    try:
+        httpx.post(url, json=payload, timeout=10)
+    except Exception as exc:  # pragma: no cover
+        print(f"telegram answerCallbackQuery failed: {exc}")
+
+
+def _handle_callback(chat_id: int, message_id: int, query_id: str, data: str) -> None:
+    """Dispatch an inline-button tap using the SAME allowlist + handlers as text commands."""
+    if data not in ALLOWED_COMMANDS:
+        _answer_callback(query_id, "Unknown action")
+        return
+    # The button carries the action; the user can attach a device via text afterwards.
+    # For a single-tap all-device action we still require the allowlist (checked in _handle_command).
+    # Reuse the text-command path by synthesizing the command.
+    _handle_command(chat_id, data)
+    _answer_callback(query_id, "Queued")
 
 
 def _resolve_device(device_query: str | None) -> str | None:
@@ -204,6 +267,95 @@ def _handle_command(chat_id: int, text: str) -> None:
                     return
                 _queue(did, "LOCK", chat_id)
 
+        elif cmd == "/unlock":
+            target = parts[1].lower() if len(parts) > 1 else "all"
+            if target == "all":
+                devices = _all_devices()
+                if not devices:
+                    _send_message(chat_id, "No devices.")
+                    return
+                sent = 0
+                for d in devices:
+                    _queue(d["device_id"], "UNLOCK", chat_id)
+                    sent += 1
+                _send_message(chat_id, f"UNLOCK queued for {sent} device(s).")
+            else:
+                did = _resolve_device(target)
+                if did is None:
+                    _send_message(chat_id, f"Device not found: {target}")
+                    return
+                _queue(did, "UNLOCK", chat_id)
+
+        elif cmd in ("/start", "/menu"):
+            _send_menu(chat_id)
+
+        elif cmd == "/location":
+            query = parts[1] if len(parts) > 1 else None
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "Device not found.")
+                return
+            try:
+                r = _admin_get(f"/admin/devices/{did}/location")
+                if r.status_code == 404:
+                    _send_message(chat_id, f"No location reported yet for {did}.")
+                    return
+                r.raise_for_status()
+                loc = r.json()
+                lat, lng = loc.get("lat"), loc.get("lng")
+                _send_message(chat_id, f"Location for {loc.get('device_id', did)} (updated {loc.get('updated_at')}):\nhttps://maps.google.com/?q={lat},{lng}")
+            except Exception as exc:
+                _send_message(chat_id, f"Failed to fetch location: {exc}")
+
+        elif cmd == "/start_live_location":
+            query = parts[1] if len(parts) > 1 else None
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "Device not found.")
+                return
+            _queue(did, "START_LIVE_LOCATION", chat_id)
+
+        elif cmd == "/stop_live_location":
+            query = parts[1] if len(parts) > 1 else None
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "Device not found.")
+                return
+            _queue(did, "STOP_LIVE_LOCATION", chat_id)
+
+        elif cmd == "/usage":
+            query = parts[1] if len(parts) > 1 else None
+            did = _resolve_device(query)
+            if did is None:
+                _send_message(chat_id, "Device not found.")
+                return
+            try:
+                r = _admin_get(f"/admin/devices/{did}/usage")
+                if r.status_code == 404:
+                    _send_message(chat_id, f"No usage reported yet for {did}.")
+                    return
+                r.raise_for_status()
+                data = r.json()
+                apps = data.get("apps", [])
+                if not apps:
+                    _send_message(chat_id, f"No usage data for {did}.")
+                    return
+                lines = [f"Usage for {did} (updated {data.get('updated_at')}):"]
+                for a in apps[:5]:
+                    lines.append(f"- {a.get('package', '?')}: {int(a.get('foreground_ms', 0))//60000} min")
+                _send_message(chat_id, "\n".join(lines))
+            except Exception as exc:
+                _send_message(chat_id, f"Failed to fetch usage: {exc}")
+
+        elif cmd == "/help":
+            _send_message(
+                chat_id,
+                "Commands: /devices /status /lock <device|all> /unlock <device|all> "
+                "/schedule <day> <HH:MM> /clear_schedule <device> /location [device] "
+                "/start_live_location [device] /stop_live_location [device] /usage [device]\n"
+                "Or tap /menu for buttons.",
+            )
+
         elif cmd == "/schedule":
             # /schedule <day> <HH:MM> [device]
             if len(parts) < 3:
@@ -244,7 +396,7 @@ def _queue(device_id: str, command: str, chat_id: int) -> None:
     token = _admin_token()
     try:
         r = httpx.post(
-            f"{os.environ.get('MDM_BASE_URL', 'http://localhost:8000')}/admin/devices/{device_id}/commands",
+            f"{_self_base()}/admin/devices/{device_id}/commands",
             json={"command": command},
             headers={"Authorization": f"Bearer {token}"},
             timeout=10,
@@ -258,7 +410,7 @@ def _create_schedule(device_id: str, cron: str, chat_id: int) -> None:
     token = _admin_token()
     try:
         r = httpx.post(
-            f"{os.environ.get('MDM_BASE_URL', 'http://localhost:8000')}/admin/devices/{device_id}/schedules",
+            f"{_self_base()}/admin/devices/{device_id}/schedules",
             json={"command": "LOCK", "cron": cron},
             headers={"Authorization": f"Bearer {token}"},
             timeout=10,
@@ -275,6 +427,7 @@ def _create_schedule(device_id: str, cron: str, chat_id: int) -> None:
 class _TelegramUpdate(BaseModel):
     update_id: int
     message: dict | None = None
+    callback_query: dict | None = None
 
 
 @router.post("/telegram/webhook")
@@ -292,7 +445,27 @@ async def telegram_webhook(
 
     body = await request.json()
     update = _TelegramUpdate(**body) if body else None
-    if update is None or not update.message:
+    if update is None:
+        return {"ok": True}
+
+    # Inline-button taps (callback_query) — same allowlist, same handlers.
+    if update.callback_query:
+        cq = update.callback_query
+        chat = (cq.get("message") or {}).get("chat") or {}
+        from_ = cq.get("from") or {}
+        chat_id = chat.get("id")
+        user_id = from_.get("id")
+        if chat_id is None or user_id is None:
+            _answer_callback(cq.get("id", ""), None)
+            return {"ok": True}
+        if user_id not in _allowed_ids():
+            print(f"telegram: rejected unauthorized callback user_id={user_id}")
+            _answer_callback(cq.get("id", ""), "Not authorized.")
+            return {"ok": True}
+        _handle_callback(chat_id, (cq.get("message") or {}).get("message_id", 0), cq.get("id", ""), cq.get("data", ""))
+        return {"ok": True}
+
+    if not update.message:
         return {"ok": True}  # ignore non-message updates (edits, etc.)
 
     msg = update.message
@@ -367,7 +540,7 @@ async def _poll_updates(client: httpx.AsyncClient) -> None:
         try:
             r = await client.get(
                 url,
-                params={"offset": _offset, "timeout": _POLL_TIMEOUT, "allowed_updates": '["message"]'},
+                params={"offset": _offset, "timeout": _POLL_TIMEOUT, "allowed_updates": '["message","callback_query"]'},
                 timeout=_POLL_TIMEOUT + 5,
             )
             if r.status_code == 409:
@@ -384,6 +557,26 @@ async def _poll_updates(client: httpx.AsyncClient) -> None:
             backoff_idx = 0
             for update in data.get("result", []):
                 _offset = max(_offset, int(update.get("update_id", 0)) + 1)
+                # Inline-button taps first.
+                cq = update.get("callback_query")
+                if cq:
+                    chat = (cq.get("message") or {}).get("chat") or {}
+                    from_ = cq.get("from") or {}
+                    chat_id, user_id = chat.get("id"), from_.get("id")
+                    if chat_id is None or user_id is None:
+                        continue
+                    if int(user_id) not in _allowed_ids():
+                        print(f"telegram polling: rejected unauthorized callback user_id={user_id}")
+                        await asyncio.to_thread(_answer_callback, cq.get("id", ""), "Not authorized.")
+                        continue
+                    await asyncio.to_thread(
+                        _handle_callback,
+                        int(chat_id),
+                        (cq.get("message") or {}).get("message_id", 0),
+                        cq.get("id", ""),
+                        cq.get("data", ""),
+                    )
+                    continue
                 parsed = _extract_update(update)
                 if parsed is None:
                     continue
