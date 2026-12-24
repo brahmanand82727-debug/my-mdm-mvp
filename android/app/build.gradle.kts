@@ -50,6 +50,6 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.moshi.kotlin)
 
-    testImplementation(libs.junit)
+    testImplementation(libs.junit4)
     testImplementation(libs.kotlinx.coroutines.test)
 }
