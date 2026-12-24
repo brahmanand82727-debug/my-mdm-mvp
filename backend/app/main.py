@@ -157,6 +157,67 @@ def list_devices(_admin: dict = Depends(admin_dep)):
 
 
 # --------------------------------------------------------------------------- #
+# Device-scoped endpoints (device JWT from /auth/register)
+# --------------------------------------------------------------------------- #
+def device_dep(authorization: Annotated[str, Header()] = "") -> dict:
+    """Dependency requiring a device-scoped JWT."""
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bearer token required")
+    try:
+        payload = decode_token(token)
+    except ValueError:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid token")
+    if payload.get("scope") != "device":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "device scope required")
+    return payload
+
+
+class CommandResultRequest(BaseModel):
+    status: Literal["done", "failed"]
+    detail: str | None = None
+
+
+@app.get("/device/commands")
+def get_pending_commands(_device: dict = Depends(device_dep)):
+    """Return queued commands for the calling device."""
+    device_id = _device["sub"]
+    db = get_db()
+    rows = db.execute(
+        "SELECT command_id, command, created_at FROM commands"
+        " WHERE device_id = ? AND status = 'queued' ORDER BY created_at ASC",
+        (device_id,),
+    ).fetchall()
+    return [
+        {"command_id": r["command_id"], "command": r["command"], "created_at": r["created_at"]}
+        for r in rows
+    ]
+
+
+@app.post("/device/commands/{command_id}/result", status_code=200)
+def report_command_result(
+    command_id: str,
+    req: CommandResultRequest,
+    _device: dict = Depends(device_dep),
+):
+    """Report execution result for one of the device's own commands."""
+    device_id = _device["sub"]
+    db = get_db()
+    row = db.execute(
+        "SELECT command_id FROM commands WHERE command_id = ? AND device_id = ?",
+        (command_id, device_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "command not found for device")
+    db.execute(
+        "UPDATE commands SET status = ?, executed_at = ? WHERE command_id = ?",
+        (req.status, datetime.now(timezone.utc).isoformat(), command_id),
+    )
+    db.commit()
+    return {"command_id": command_id, "status": req.status}
+
+
+# --------------------------------------------------------------------------- #
 # Scheduled commands (day/time based LOCK / UNLOCK / STATUS)
 # --------------------------------------------------------------------------- #
 class ScheduleRequest(BaseModel):
