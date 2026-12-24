@@ -25,3 +25,4 @@ android/app/build/
 *.db
 !backend/mdm.db.example
 backend/test.db
+.env
