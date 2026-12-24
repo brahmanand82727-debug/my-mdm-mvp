@@ -2,6 +2,7 @@ package com.example.mdm.sync
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 import androidx.work.Worker
 import androidx.work.WorkerParameters
@@ -19,11 +20,9 @@ class MdmSyncWorker(context: Context, params: WorkerParameters) : Worker(context
         val context = applicationContext
         val info = MdmAdminController.deviceInfo(context)
         Log.i("MdmSyncWorker", "status=$info")
-        context.sendBroadcast(
-            Intent("com.example.mdm.action.STATUS_UPDATED")
-                .putExtra("status", info.toString())
-                .addFlags(Intent.FLAG_RECEIVER_NOT_EXPORTED),
-        )
+        val statusIntent = Intent("com.example.mdm.action.STATUS_UPDATED")
+            .putExtra("status", info.toString())
+        context.sendBroadcast(statusIntent)
         return Result.success()
     }
 }

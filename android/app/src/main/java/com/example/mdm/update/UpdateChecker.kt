@@ -1,6 +1,7 @@
 package com.example.mdm.update
 
 import android.content.Context
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
@@ -33,11 +34,19 @@ class UpdateChecker(private val context: Context) {
     /** Returns null when up to date or unreachable (never throws for UX). */
     suspend fun checkForUpdate(): UpdateInfo? = withContext(Dispatchers.IO) {
         runCatching {
+            val localCode: Long = runCatching {
+                val pi = context.packageManager.getPackageInfo(
+                    context.packageName,
+                    0, // GET_META_DATA etc. not needed; versionCode is on PackageInfo
+                )
+                @Suppress("DEPRECATION")
+                pi.versionCode.toLong()
+            }.getOrDefault(1L)
             val body = httpGet("$BASE/version.json")
             val json = JSONObject(body)
             val remoteCode = json.getInt("version_code")
-            if (remoteCode <= BuildConfig.VERSION_CODE) {
-                Log.i(TAG, "up to date (remote=$remoteCode local=${BuildConfig.VERSION_CODE})")
+            if (remoteCode <= localCode) {
+                Log.i(TAG, "up to date (remote=$remoteCode local=$localCode)")
                 return@runCatching null
             }
             UpdateInfo(

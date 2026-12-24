@@ -10,5 +10,9 @@
     <string name="install_unknown">Allow installing unknown apps to update.</string>
     <string name="status_locked">Device is locked</string>
     <string name="status_unlocked">Device is unlocked</string>
-    <string name="activate_admin">Activate Device Admin</string>
+    <string name="schedule_set">Set scheduled lock</string>
+    <string name="schedule_clear">Clear schedule</string>
+    <string name="schedule_saved">Schedule saved</string>
+    <string name="schedule_cancelled">Schedule cancelled</string>
+    <string name="schedule_notice_only">Reminder only (do not lock)</string>
 </resources>

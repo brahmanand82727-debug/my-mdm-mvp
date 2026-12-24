@@ -117,3 +117,85 @@ GitHub Release, so the checksum always matches the published artifact.
 - Commands are allow-listed (`LOCK`/`UNLOCK`/`STATUS`); unknown commands are rejected.
 - The backend never trusts the client for authorization; admin endpoints require an
   admin-scoped JWT.
+
+---
+
+## 7. Timed / Scheduled Lock (new)
+
+You can lock (or just remind) a device on a recurring schedule from two sides:
+the app itself (local schedule) and the backend (cron-driven LOCK command).
+
+### 7.1 Local schedule on the Android app
+
+1. Open the app and reach the **Scheduled lock** section.
+2. Pick the day (e.g. **Sunday**) and the time (e.g. **00:00**).
+3. Tap **Set scheduled lock** (saves the day/time and arms the next occurrence).
+   - The alarm fires via `AlarmManager` (exact when permitted, otherwise inexact).
+   - Every `PendingIntent` uses `FLAG_IMMUTABLE` (Android 14 compliance).
+4. To cancel: tap **Clear schedule**. This un-arms the alarm and disables the
+   schedule. There is also a manual **unlock** command (see §6) to immediately
+   release a lock from the admin console.
+5. The current schedule is shown under "Scheduled lock" until you clear it.
+
+Notes:
+- The receiver re-arms itself each time it fires, so a daily/weekly recurrence
+  keeps running.
+- If the phone's battery optimization suppresses exact alarms, Android falls
+  back to inexact delivery; the schedule still fires at the next allowed window.
+- A "reminder only" mode is supported in code but the UI defaults to a real
+  device lock (`LOCK`) for safety.
+
+### 7.2 Backend scheduled command (cron / APScheduler compatible)
+
+Optional server-side trigger that queues a `LOCK` (or `UNLOCK`/`STATUS`) for a
+device at a specific day/time. Cron syntax is 5 fields:
+`minute hour day-of-month month day-of-week`, using UTC. Day names
+(`MON`, `TUE`, …) and steps (`*/15`) are accepted.
+
+Create a schedule:
+
+```
+curl -X POST "https://<host>/admin/devices/<device_id>/schedules" \
+  -H "Authorization: Bearer <ADMIN_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"command":"LOCK","cron":"0 0 * * 0"}'
+```
+
+- `0 0 * * 0` = every Sunday 00:00 UTC.
+- Response is `201` with the schedule and its `next_run` (UTC ISO-8601).
+- Invalid cron or a command outside `LOCK`/`UNLOCK`/`STATUS` returns `422`.
+
+List schedules:
+
+```
+GET /admin/devices/<device_id>/schedules
+```
+
+Disable a schedule (stops firing, keeps the row):
+
+```
+POST /admin/devices/<device_id>/schedules/<schedule_id>/disable
+```
+
+Delete it entirely:
+
+```
+DELETE /admin/devices/<device_id>/schedules/<schedule_id>
+```
+
+The scheduler uses a stdlib 5-field matcher (`backend/app/scheduler.py`); the
+stored cron string is portable to APScheduler's `CronTrigger` if you prefer
+APScheduler for the actual firing loop. This MVP queues the command on the next
+matching boundary via the API surface; for continuous background firing, run a
+small worker that polls due schedules and calls the existing
+`POST /admin/devices/{id}/commands` (LOCK) endpoint.
+
+### 7.3 Backend tests for schedules
+
+```
+cd backend
+pytest -q
+```
+
+Includes coverage for: create/list/disable/delete schedules, validation of
+cron and command allow-list, admin auth, and `next_run` calculations.

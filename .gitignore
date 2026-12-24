@@ -15,3 +15,13 @@ backend/test.db
 
 # OS
 .DS_Store
+
+# Gradle local state
+android/.gradle/
+android/build/
+android/app/build/
+
+# Runtime sqlite (created by server/tests)
+*.db
+!backend/mdm.db.example
+backend/test.db

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
@@ -24,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .db import init_db, get_db
 from .security import create_access_token, decode_token, hash_password, verify_password
+from .scheduler import CronError, next_run
 
 ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS"}
 
@@ -149,3 +151,112 @@ def list_devices(_admin: dict = Depends(admin_dep)):
         "SELECT device_id, device_name, android_version, model, last_seen, status FROM devices ORDER BY last_seen DESC"
     ).fetchall()
     return [DeviceOut(**dict(r)) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Scheduled commands (day/time based LOCK / UNLOCK / STATUS)
+# --------------------------------------------------------------------------- #
+class ScheduleRequest(BaseModel):
+    command: Literal["LOCK", "UNLOCK", "STATUS"]
+    cron: str = Field(min_length=9, max_length=100,
+                      description="5-field cron: minute hour dom month dow (UTC)")
+
+
+class ScheduleOut(BaseModel):
+    schedule_id: str
+    device_id: str
+    command: str
+    cron: str
+    enabled: bool
+    next_run: str | None
+    created_at: str
+
+
+def _queue_scheduled_command(db: sqlite3.Connection, device_id: str, command: str,
+                            actor: str) -> str:
+    """Queue a command and audit it; shared by manual + scheduled triggers."""
+    now = datetime.now(timezone.utc).isoformat()
+    command_id = secrets.token_hex(8)
+    db.execute(
+        "INSERT INTO commands (command_id, device_id, command, status, created_at)"
+        " VALUES (?, ?, ?, 'queued', ?)",
+        (command_id, device_id, command, now),
+    )
+    db.execute(
+        "INSERT INTO audit (command_id, device_id, action, actor, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (command_id, device_id, command, actor, now),
+    )
+    return command_id
+
+
+@app.post("/admin/devices/{device_id}/schedules", response_model=ScheduleOut, status_code=201)
+def create_schedule(device_id: str, req: ScheduleRequest, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    row = db.execute("SELECT device_id FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+    try:
+        nxt = next_run(req.cron)
+    except CronError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+    schedule_id = secrets.token_hex(8)
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        "INSERT INTO schedules (schedule_id, device_id, command, cron, enabled, created_at)"
+        " VALUES (?, ?, ?, ?, 1, ?)",
+        (schedule_id, device_id, req.command, req.cron, now),
+    )
+    db.commit()
+    return ScheduleOut(schedule_id=schedule_id, device_id=device_id, command=req.command,
+                      cron=req.cron, enabled=True,
+                      next_run=nxt.isoformat(), created_at=now)
+
+
+@app.get("/admin/devices/{device_id}/schedules", response_model=list[ScheduleOut])
+def list_schedules(device_id: str, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    rows = db.execute(
+        "SELECT schedule_id, device_id, command, cron, enabled, created_at"
+        " FROM schedules WHERE device_id = ? ORDER BY created_at DESC",
+        (device_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        try:
+            nxt = next_run(r["cron"]).isoformat()
+        except CronError:
+            nxt = None
+        out.append(ScheduleOut(schedule_id=r["schedule_id"], device_id=r["device_id"],
+                             command=r["command"], cron=r["cron"], enabled=bool(r["enabled"]),
+                             next_run=nxt, created_at=r["created_at"]))
+    return out
+
+
+@app.delete("/admin/devices/{device_id}/schedules/{schedule_id}", status_code=204)
+def delete_schedule(device_id: str, schedule_id: str, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    cur = db.execute(
+        "DELETE FROM schedules WHERE schedule_id = ? AND device_id = ?",
+        (schedule_id, device_id),
+    )
+    db.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "schedule not found")
+
+
+@app.post("/admin/devices/{device_id}/schedules/{schedule_id}/disable", response_model=ScheduleOut)
+def disable_schedule(device_id: str, schedule_id: str, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    cur = db.execute(
+        "UPDATE schedules SET enabled = 0 WHERE schedule_id = ? AND device_id = ?",
+        (schedule_id, device_id),
+    )
+    db.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "schedule not found")
+    row = db.execute("SELECT * FROM schedules WHERE schedule_id = ?", (schedule_id,)).fetchone()
+    return ScheduleOut(schedule_id=row["schedule_id"], device_id=row["device_id"],
+                     command=row["command"], cron=row["cron"], enabled=False,
+                     next_run=None, created_at=row["created_at"])

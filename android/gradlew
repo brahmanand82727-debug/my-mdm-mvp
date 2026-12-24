@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Launcher: uses the Gradle 8.14.3 distribution cached by the wrapper.
+# (The system gradle is 5.x and cannot parse the Kotlin DSL in this project.)
+GRADLE814="$HOME/.gradle/wrapper/dists/gradle-8.14.3-bin/cv11ve7ro1n3o1j4so8xd9n66/gradle-8.14.3/bin/gradle"
+exec "$GRADLE814" --no-daemon "$@"

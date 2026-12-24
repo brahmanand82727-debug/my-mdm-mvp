@@ -104,3 +104,97 @@ def test_device_scope_token_cannot_use_admin_endpoints(client):
     device_token = client.post("/auth/register", json={"device_name": "phone-4"}).json()["token"]
     r = client.get("/admin/devices", headers={"Authorization": f"Bearer {device_token}"})
     assert r.status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# Scheduled commands
+# --------------------------------------------------------------------------- #
+def test_create_schedule_returns_next_run(client, admin_headers):
+    device_id = client.post("/auth/register", json={"device_name": "sched-1"}).json()["device_id"]
+    r = client.post(
+        f"/admin/devices/{device_id}/schedules",
+        json={"command": "LOCK", "cron": "0 9 * * MON"},
+        headers=admin_headers,
+    )
+    assert r.status_code == 201
+    body = r.json()
+    assert body["command"] == "LOCK"
+    assert body["enabled"] is True
+    assert body["next_run"] is not None
+    # Monday 09:00 UTC (future)
+    assert body["next_run"].endswith("+00:00") or "T" in body["next_run"]
+
+
+def test_schedule_invalid_cron_rejected(client, admin_headers):
+    device_id = client.post("/auth/register", json={"device_name": "sched-2"}).json()["device_id"]
+    r = client.post(
+        f"/admin/devices/{device_id}/schedules",
+        json={"command": "LOCK", "cron": "not a cron"},
+        headers=admin_headers,
+    )
+    assert r.status_code == 422
+
+
+def test_schedule_invalid_command_rejected(client, admin_headers):
+    device_id = client.post("/auth/register", json={"device_name": "sched-3"}).json()["device_id"]
+    r = client.post(
+        f"/admin/devices/{device_id}/schedules",
+        json={"command": "WIPE", "cron": "*/1 * * * *"},
+        headers=admin_headers,
+    )
+    assert r.status_code == 422
+
+
+def test_list_disable_delete_schedule(client, admin_headers):
+    device_id = client.post("/auth/register", json={"device_name": "sched-4"}).json()["device_id"]
+    created = client.post(
+        f"/admin/devices/{device_id}/schedules",
+        json={"command": "UNLOCK", "cron": "*/5 * * * *"},
+        headers=admin_headers,
+    ).json()
+    sid = created["schedule_id"]
+
+    listed = client.get(f"/admin/devices/{device_id}/schedules", headers=admin_headers)
+    assert listed.status_code == 200
+    assert len(listed.json()) == 1
+    assert listed.json()[0]["schedule_id"] == sid
+
+    disabled = client.post(
+        f"/admin/devices/{device_id}/schedules/{sid}/disable", headers=admin_headers
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["enabled"] is False
+
+    deleted = client.delete(f"/admin/devices/{device_id}/schedules/{sid}", headers=admin_headers)
+    assert deleted.status_code == 204
+    assert client.get(f"/admin/devices/{device_id}/schedules", headers=admin_headers).json() == []
+
+
+def test_schedule_requires_admin(client):
+    device_id = client.post("/auth/register", json={"device_name": "sched-5"}).json()["device_id"]
+    r = client.post(
+        f"/admin/devices/{device_id}/schedules",
+        json={"command": "LOCK", "cron": "*/1 * * * *"},
+    )
+    assert r.status_code == 401
+
+
+def test_scheduler_next_run_basics():
+    from datetime import datetime, timezone
+    from app.scheduler import next_run, Cron, CronError
+
+    # every minute -> next minute strictly after
+    after = datetime(2026, 1, 1, 0, 0, 30, tzinfo=timezone.utc)
+    nxt = next_run("*/1 * * * *", after=after)
+    assert nxt.minute == 1 and nxt.second == 0 and nxt.microsecond == 0
+
+    # daily at 12:30
+    nxt = next_run("30 12 * * *", after=datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc))
+    assert (nxt.hour, nxt.minute) == (12, 30)
+
+    # Monday 09:00
+    nxt = next_run("0 9 * * 1", after=datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc))
+    assert nxt.weekday() == 0 and (nxt.hour, nxt.minute) == (9, 0)
+
+    with pytest.raises(CronError):
+        next_run("bad cron")

@@ -27,6 +27,19 @@ CREATE TABLE IF NOT EXISTS commands (
     executed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id TEXT PRIMARY KEY,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    command     TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS')),
+    -- Cron-style 5-field expression: minute hour dom month dow
+    cron        TEXT NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status);
+CREATE INDEX IF NOT EXISTS idx_schedules_device ON schedules(device_id, enabled);
+
 CREATE TABLE IF NOT EXISTS audit (
     audit_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     command_id TEXT NOT NULL,
@@ -35,8 +48,6 @@ CREATE TABLE IF NOT EXISTS audit (
     actor      TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status);
 """
 
 

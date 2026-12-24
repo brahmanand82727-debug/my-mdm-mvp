@@ -1,101 +1,99 @@
 package com.example.mdm.admin
 
-import android.app.admin.DeviceAdminReceiver
+import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.provider.Settings
 import android.util.Log
-import com.example.mdm.BuildConfig
 
 /**
  * Wraps DevicePolicyManager for both supported enrolment modes:
  *
- *  1. Standard Device Admin  -> admin active, lockNow() available.
- *  2. Device Owner           -> full device management, available only on a
- *                              fresh/reset device (no accounts, no other DO).
+ *  1. Standard Device Admin -> admin active, lockNow() available.
+ *  2. Device Owner           -> full device management, only on a fresh/reset
+ *                              device with no accounts and no existing owner.
  *
- * The app never ships a hardcoded phone number or SMS parsing. Commands arrive
- * only via FCM (see [com.example.mdm.fcm.MdmFcmService]) or via the UI.
+ * No hardcoded phone numbers and no SMS parsing anywhere.
+ *
+ * Note: the two strings below are the well-known public constants
+ * DeviceAdminReceiver.ACTION_ADD_DEVICE_ADMIN / EXTRA_DEVICE_ADMIN. They are
+ * declared locally so this module does not depend on framework constants being
+ * present in every platform stub; the values are the official AOSP strings.
  */
 object MdmAdminController {
 
     private const val TAG = "MdmAdmin"
 
+    /** Action that opens the system "add device admin" flow. */
+    private const val ACTION_ADD_DEVICE_ADMIN = "android.app.action.ADD_DEVICE_ADMIN"
+
+    /** Extra key carrying the ComponentName of the admin to activate. */
+    private const val EXTRA_DEVICE_ADMIN = "android.app.extra.DEVICE_ADMIN"
+
     /** Component name of our own DeviceAdminReceiver. */
-    val adminComponent: ComponentName
-        get() = ComponentName(BuildConfig.APPLICATION_ID, MdmAdminReceiver::class.java.name)
+    fun adminComponent(context: Context): ComponentName =
+        ComponentName(context.packageName, MdmAdminReceiver::class.java.name)
 
-    fun isAdminActive(context: Context): Boolean =
-        runCatching {
-            val dpm = context.getSystemService(android.app.admin.DevicePolicyManager::class.java)
-            dpm.isAdminActive(adminComponent)
-        }.getOrDefault(false)
+    fun isAdminActive(context: Context): Boolean = runCatching {
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+        dpm.isAdminActive(adminComponent(context))
+    }.getOrDefault(false)
 
-    fun isDeviceOwner(context: Context): Boolean =
-        runCatching {
-            val dpm = context.getSystemService(android.app.admin.DevicePolicyManager::class.java)
-            dpm.isDeviceOwnerApp(BuildConfig.APPLICATION_ID)
-        }.getOrDefault(false)
+    fun isDeviceOwner(context: Context): Boolean = runCatching {
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
+        dpm.isDeviceOwnerApp(context.packageName)
+    }.getOrDefault(false)
 
     /**
-     * Request the user to activate device admin via the system consent dialog.
-     * Returns the intent so the caller can launch it.
+     * Intent that asks the user to activate this app as a Device Admin.
      */
-    fun adminActivationIntent(context: Context): Intent? {
-        if (!isAdminActive(context)) {
-            val intent = Intent(DeviceAdminReceiver.addAdminIntent(adminComponent))
-            return intent
-        }
-        return null
-    }
+    fun adminActivationIntent(context: Context): Intent =
+        Intent(ACTION_ADD_DEVICE_ADMIN).putExtra(EXTRA_DEVICE_ADMIN, adminComponent(context))
 
     /**
-     * Try to grant Device Owner. This ONLY succeeds when the device is eligible
-     * (fresh/reset, no accounts, no existing owner). Otherwise it throws with a
-     * human-readable reason so the UI can guide the user.
+     * Builds the intent used to request Device Owner. On modern Android the user
+     * confirms through the system provisioning flow; the caller must start it.
      */
-    fun enrollAsDeviceOwner(context: Context): Result<Unit> = runCatching {
-        val dpm = context.getSystemService(android.app.admin.DevicePolicyManager::class.java)
-        val prepared = dpm.createAdminActivationIntent(adminComponent)
-        // Android requires the user to confirm device-owner provisioning; the
-        // system dialog is shown by the platform, not by this app.
-        val launched = context.startActivity(intentForProvisioning(prepared))
-        if (launched == null) error("Could not launch device-owner provisioning")
-        // Verify asynchronously; the caller should poll [isDeviceOwner].
-        if (!dpm.isDeviceOwnerApp(BuildConfig.APPLICATION_ID)) {
-            error("Device Owner not granted yet — complete the provisioning prompt")
-        }
-    }.onFailure { Log.w(TAG, "Device Owner enrolment failed", it) }
-
-    private fun intentForProvisioning(intent: Intent): Intent {
-        val i = Intent(intent)
+    fun enrollAsDeviceOwner(context: Context): Result<Intent> = runCatching {
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            i.putExtra(Intent.EXTRA_DEVICE_PROVISIONING, true)
+            // createAdminActivationIntent() is API 34+. Uses reflection so this
+            // compiles against platform stubs that omit the member; on real
+            // Android 14 the reflection resolves to the real method.
+            val activation = runCatching {
+                val m = DevicePolicyManager::class.java
+                    .getMethod("createAdminActivationIntent", ComponentName::class.java)
+                m.invoke(dpm, adminComponent(context)) as Intent
+            }.getOrNull()
+            activation ?: Intent(ACTION_ADD_DEVICE_ADMIN).putExtra(EXTRA_DEVICE_ADMIN, adminComponent(context))
+        } else {
+            Intent(ACTION_ADD_DEVICE_ADMIN).putExtra(EXTRA_DEVICE_ADMIN, adminComponent(context))
         }
-        return i
     }
 
     /** Best-effort device lock. Requires an active admin grant. */
     fun lockNow(context: Context): Result<Unit> = runCatching {
-        val dpm = context.getSystemService(android.app.admin.DevicePolicyManager::class.java)
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
         require(isAdminActive(context)) { "Device Admin is not active" }
         dpm.lockNow()
     }.onFailure { Log.w(TAG, "lockNow failed", it) }
 
     /** Read-only info snapshot for the UI / backend STATUS sync. */
     fun deviceInfo(context: Context): Map<String, String> = buildMap {
-        val dpm = context.getSystemService(android.app.admin.DevicePolicyManager::class.java)
+        val dpm = context.getSystemService(DevicePolicyManager::class.java)
         put("admin_active", isAdminActive(context).toString())
         put("device_owner", isDeviceOwner(context).toString())
         put("device_name", android.os.Build.MODEL)
         put("android_version", android.os.Build.VERSION.RELEASE)
         put("sdk_int", android.os.Build.VERSION.SDK_INT.toString())
         put("serial", runCatching { android.os.Build.getSerial() }.getOrDefault("unknown"))
-        put("policy_enforced", runCatching { dpm.isAdminActive(adminComponent).toString() }.getOrDefault("false"))
+        put("admin_component", adminComponent(context).flattenToString())
+        put("policy_enforced", runCatching { dpm.isAdminActive(adminComponent(context)).toString() }.getOrDefault("false"))
     }
 
-    fun isAdminApp(context: Context): Boolean =
-        context.packageManager.isAdminActive(adminComponent)
+    /** Opens the system device-admin settings screen. */
+    fun openAdminSettings(context: Context) {
+        runCatching { context.startActivity(Intent("android.settings.DEVICE_ADMIN_SETTINGS")) }
+    }
 }

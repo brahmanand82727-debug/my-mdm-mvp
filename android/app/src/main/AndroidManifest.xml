@@ -61,14 +61,18 @@
         </service>
 
         <!--
-            Periodic re-sync of device status / queued commands so the backend
-            always has fresh state even if no push arrives.
+            BroadcastReceiver that fires when the scheduled lock alarm triggers.
+            Declared non-exported (only our AlarmManager can reach it).
         -->
-        <service
-            android:name=".sync.MdmSyncService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".schedule.ScheduledLockReceiver"
+            android:exported="false" />
 
+        <!--
+            Periodic re-sync of device status / queued commands runs through
+            MdmSyncWorker (WorkManager), see MdmApp.kt. No foreground service
+            is required for the periodic sync.
+        -->
         <provider
             android:name="androidx.work.impl.WorkManagerInitializer"
             android:authorities="${applicationId}.workmanager"
