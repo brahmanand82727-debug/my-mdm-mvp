@@ -73,10 +73,9 @@
             MdmSyncWorker (WorkManager), see MdmApp.kt. No foreground service
             is required for the periodic sync.
         -->
-        <provider
-            android:name="androidx.work.impl.WorkManagerInitializer"
-            android:authorities="${applicationId}.workmanager"
-            android:exported="false" />
+        <!-- WorkManager is auto-initialized by androidx.startup; no explicit
+             WorkManagerInitializer provider is declared (declaring it without the
+             initializer on the runtime classpath crashes app startup). -->
     </application>
 
 </manifest>
