@@ -21,6 +21,9 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+
+from .telegram import router as telegram_router, start_polling, stop_polling
 from pydantic import BaseModel, Field
 
 from .db import init_db, get_db
@@ -30,7 +33,24 @@ from .telegram import router as telegram_router
 
 ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS"}
 
-app = FastAPI(title="MDM MVP API", version="1.0.0")
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    # Start the optional getUpdates poller (no-op when disabled/unconfigured).
+    # Never let polling failure prevent startup.
+    try:
+        start_polling()
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"telegram polling: failed to start: {exc}")
+    try:
+        yield
+    finally:
+        try:
+            stop_polling()
+        except Exception:  # pragma: no cover
+            pass
+
+
+app = FastAPI(title="MDM MVP API", version="1.0.0", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,

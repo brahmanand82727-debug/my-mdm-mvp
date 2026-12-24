@@ -21,8 +21,10 @@ with the same MDM_ADMIN_JWT_SECRET. Only allow-listed Telegram users may invoke 
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import sys
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -64,6 +66,11 @@ def _bot_token() -> str:
     if not token:
         raise HTTPException(503, "TELEGRAM_BOT_TOKEN not configured")
     return token
+
+
+def _bot_token_or_none() -> str | None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    return token or None
 
 
 def _webhook_secret() -> str:
@@ -313,3 +320,130 @@ def assert_configured_for_tests() -> None:
         raise RuntimeError("TELEGRAM_BOT_TOKEN not set")
     if not _allowed_ids():
         raise RuntimeError("ALLOWED_TELEGRAM_USER_IDS not set")
+
+
+# ---------------------------------------------------------------------------
+# Long-polling mode (getUpdates)
+#
+# Keeps webhook support intact AND adds an optional background poller so the
+# backend can receive Telegram updates over a private LAN (no public HTTPS URL
+# needed). Enabled when TELEGRAM_BOT_TOKEN is set and TELEGRAM_USE_POLLING
+# defaults to true. Never calls deleteWebhook on startup (callers may run both
+# modes; the offset keeps them from double-processing), and never lets a
+# transient Telegram outage crash FastAPI.
+# ---------------------------------------------------------------------------
+_POLL_TIMEOUT = 25          # long-poll seconds (must be < client/proxy timeout)
+_POLL_BACKOFF = [1, 2, 4, 8, 16]
+_offset = 0                 # shared getUpdates offset
+_poller_task: asyncio.Task | None = None
+
+
+def _use_polling() -> bool:
+    return os.environ.get("TELEGRAM_USE_POLLING", "true").lower() in ("1", "true", "yes", "on")
+
+
+def _extract_update(update: dict) -> tuple[int, int, str] | None:
+    """Return (chat_id, user_id, text) for a message update, else None."""
+    msg = update.get("message")
+    if not msg:
+        return None
+    chat = msg.get("chat", {})
+    user = msg.get("from", {})
+    chat_id = chat.get("id")
+    user_id = user.get("id")
+    text = msg.get("text", "")
+    if chat_id is None or user_id is None or not text:
+        return None
+    return int(chat_id), int(user_id), text
+
+
+async def _poll_updates(client: httpx.AsyncClient) -> None:
+    """Long-poll getUpdates and dispatch allowed messages. Runs until stopped."""
+    global _offset
+    token = _bot_token()
+    url = f"{_TELEGRAM_API}/bot{token}/getUpdates"
+    backoff_idx = 0
+    while True:
+        try:
+            r = await client.get(
+                url,
+                params={"offset": _offset, "timeout": _POLL_TIMEOUT, "allowed_updates": '["message"]'},
+                timeout=_POLL_TIMEOUT + 5,
+            )
+            if r.status_code == 409:
+                # Another poller/webhook is active; back off and retry.
+                print("telegram polling: 409 conflict (another poller/webhook active), backing off")
+                await asyncio.sleep(5)
+                continue
+            if r.status_code != 200:
+                print(f"telegram polling: HTTP {r.status_code}, backing off")
+                await asyncio.sleep(_POLL_BACKOFF[min(backoff_idx, len(_POLL_BACKOFF) - 1)])
+                backoff_idx += 1
+                continue
+            data = r.json()
+            backoff_idx = 0
+            for update in data.get("result", []):
+                _offset = max(_offset, int(update.get("update_id", 0)) + 1)
+                parsed = _extract_update(update)
+                if parsed is None:
+                    continue
+                chat_id, user_id, text = parsed
+                if user_id not in _allowed_ids():
+                    # Mirror the webhook: reply minimally, log (do not leak token).
+                    print(f"telegram polling: rejected unauthorized user_id={user_id}")
+                    _send_message(chat_id, "Not authorized.")
+                    continue
+                # Dispatch on a thread so the event loop stays responsive.
+                await asyncio.to_thread(_handle_command, chat_id, text)
+        except (httpx.HTTPError, asyncio.CancelledError):
+            if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                raise
+            print("telegram polling: network error, backing off")
+            await asyncio.sleep(_POLL_BACKOFF[min(backoff_idx, len(_POLL_BACKOFF) - 1)])
+            backoff_idx += 1
+        except Exception as exc:  # never let the poller kill FastAPI
+            print(f"telegram polling: unexpected error: {exc}")
+            await asyncio.sleep(2)
+
+
+def start_polling() -> asyncio.Task | None:
+    """Start the getUpdates poller as an asyncio task. Idempotent. Returns the task or None."""
+    global _poller_task
+    if _poller_task and not _poller_task.done():
+        return _poller_task
+    if not _use_polling():
+        print("telegram polling: disabled (TELEGRAM_USE_POLLING=false)")
+        return None
+    if not _bot_token_or_none():
+        print("telegram polling: TELEGRAM_BOT_TOKEN not set, skipping poller")
+        return None
+    if not _allowed_ids():
+        print("telegram polling: ALLOWED_TELEGRAM_USER_IDS empty, skipping poller")
+        return None
+
+    async def _runner() -> None:
+        try:
+            async with httpx.AsyncClient() as client:
+                print("telegram polling: started (getUpdates)")
+                await _poll_updates(client)
+        except asyncio.CancelledError:
+            print("telegram polling: cancelled")
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"telegram polling: fatal, stopping: {exc}")
+
+    try:
+        loop = asyncio.get_running_loop()
+        _poller_task = loop.create_task(_runner())
+        return _poller_task
+    except RuntimeError:
+        # No running loop (e.g. called at import); startup handles it instead.
+        print("telegram polling: no running event loop, deferred to startup")
+        return None
+
+
+def stop_polling() -> None:
+    global _poller_task
+    if _poller_task and not _poller_task.done():
+        _poller_task.cancel()
+    _poller_task = None

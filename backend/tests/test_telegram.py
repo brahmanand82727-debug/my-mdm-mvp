@@ -41,6 +41,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOWED_TELEGRAM_USER_IDS", "111,222")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TEST")
     monkeypatch.setenv("MDM_BASE_URL", "http://testserver")
+    # Disable the live poller in tests (fake token; we test dispatch via webhook).
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "false")
     db_mod.DB_PATH = tmp_path / "test.db"
     db_mod.init_db()
     with TestClient(app) as c:
@@ -170,3 +172,85 @@ def test_unknown_command_replies(client, replies):
     assert r.status_code == 200
     assert not any("/commands" in c["url"] or "/schedules" in c["url"] for c in admin_calls)
     assert any("Unknown command" in t or "Not allowed" in t for t in sent)
+
+
+# ---------------------------------------------------------------------------
+# Long-polling (getUpdates) tests
+# ---------------------------------------------------------------------------
+
+def test_extract_update_parses_message():
+    from app.telegram import _extract_update
+    upd = {"update_id": 5, "message": {"chat": {"id": 777}, "from": {"id": 111}, "text": "/devices"}}
+    assert _extract_update(upd) == (777, 111, "/devices")
+
+
+def test_extract_update_ignores_non_message():
+    from app.telegram import _extract_update
+    assert _extract_update({"update_id": 1, "edited_message": {"text": "/devices"}}) is None
+    assert _extract_update({"update_id": 2, "message": {"chat": {"id": 1}}}) is None  # no text
+
+
+def test_use_polling_defaults_true_and_honours_false(monkeypatch):
+    from app import telegram
+    monkeypatch.delenv("TELEGRAM_USE_POLLING", raising=False)
+    assert telegram._use_polling() is True
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "false")
+    assert telegram._use_polling() is False
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "0")
+    assert telegram._use_polling() is False
+
+
+def test_start_polling_noop_when_disabled(monkeypatch):
+    from app import telegram
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "false")
+    assert telegram.start_polling() is None
+    telegram.stop_polling()
+
+
+def test_start_polling_noop_without_token(monkeypatch):
+    from app import telegram
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "true")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    assert telegram.start_polling() is None
+
+
+def test_polling_dispatches_allowed_message(monkeypatch):
+    """One getUpdates batch -> allowed command dispatched via _handle_command."""
+    import asyncio
+    from app import telegram
+
+    monkeypatch.setenv("TELEGRAM_USE_POLLING", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:TEST")
+    monkeypatch.setenv("ALLOWED_TELEGRAM_USER_IDS", "111")
+
+    handled: list[tuple[int, str]] = []
+    monkeypatch.setattr(telegram, "_handle_command",
+                        lambda chat, text: handled.append((chat, text)))
+
+    class Resp:
+        status_code = 200
+        def json(self): return {"result": [
+            {"update_id": 10, "message": {"chat": {"id": 500}, "from": {"id": 111}, "text": "/devices"}},
+            {"update_id": 11, "message": {"chat": {"id": 501}, "from": {"id": 999}, "text": "/devices"}},  # unauthorized
+        ]}
+
+    class FakeClient:
+        def __init__(self): self.calls = 0
+        async def get(self, url, params=None, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                return Resp()
+            raise asyncio.CancelledError()  # stop after first batch
+
+    async def main():
+        client = FakeClient()
+        task = asyncio.create_task(telegram._poll_updates(client))
+        try:
+            await asyncio.wait_for(task, timeout=3)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
+    asyncio.run(main())
+    # Only the allowed user (111, chat 500) should be dispatched; offset advanced past 11.
+    assert handled == [(500, "/devices")]
+    assert telegram._offset >= 12
