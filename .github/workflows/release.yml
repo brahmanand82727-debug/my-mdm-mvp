@@ -52,7 +52,8 @@ jobs:
             mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
             SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           fi
-          yes | "$SDKM" --licenses > /dev/null
+          # Accept all SDK licenses without tripping pipefail on `yes` SIGPIPE.
+          yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       - name: Set up Gradle
