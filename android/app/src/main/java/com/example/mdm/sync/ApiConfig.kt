@@ -34,6 +34,10 @@ object ApiConfig {
         prefs(context).edit().putString(KEY_DEVICE_ID, deviceId).putString(KEY_DEVICE_TOKEN, token).apply()
     }
 
+    fun setBaseUrl(context: Context, baseUrl: String) {
+        prefs(context).edit().putString(KEY_BASE_URL, normalizeBaseUrl(baseUrl)).apply()
+    }
+
     fun clearDevice(context: Context) {
         prefs(context).edit().remove(KEY_DEVICE_TOKEN).remove(KEY_DEVICE_ID).apply()
     }

@@ -12,11 +12,16 @@ import androidx.appcompat.app.AppCompatActivity
 import com.example.mdm.admin.CommandRunner
 import com.example.mdm.admin.MdmAdminController
 import com.example.mdm.schedule.ScheduledLock
+import com.example.mdm.sync.ApiConfig
+import com.example.mdm.sync.MdmSyncWorker
+import com.example.mdm.sync.SyncEngine
 import com.example.mdm.update.UpdateChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -24,6 +29,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var infoText: TextView
     private lateinit var scheduleStatus: TextView
+    private lateinit var onboardingStatus: TextView
+    private lateinit var etBaseUrl: android.widget.EditText
     private lateinit var spinnerDay: Spinner
     private lateinit var spinnerTime: Spinner
 
@@ -43,6 +50,14 @@ class MainActivity : AppCompatActivity() {
 
         statusText = findViewById(R.id.statusText)
         infoText = findViewById(R.id.infoText)
+
+        // Backend onboarding: load saved base URL, wire register/sync buttons.
+        etBaseUrl = findViewById(R.id.etBaseUrl)
+        onboardingStatus = findViewById(R.id.onboardingStatus)
+        etBaseUrl.setText(ApiConfig.baseUrl(this))
+        findViewById<Button>(R.id.btnRegister).setOnClickListener { registerAndConnect() }
+        findViewById<Button>(R.id.btnSyncNow).setOnClickListener { syncNow() }
+        updateOnboardingStatus()
 
         findViewById<Button>(R.id.btnActivateAdmin).setOnClickListener { activateAdmin() }
         findViewById<Button>(R.id.btnDeviceOwner).setOnClickListener { tryDeviceOwner() }
@@ -175,4 +190,91 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    private fun updateOnboardingStatus() {
+        val token = ApiConfig.deviceToken(this)
+        val base = ApiConfig.baseUrl(this)
+        onboardingStatus.text = if (!token.isNullOrBlank()) {
+            "Registered ✓\n$base"
+        } else {
+            "Not registered — set the URL and tap Register & Connect"
+        }
+    }
+
+    /** POST /auth/register, save base URL + device id + JWT, then enqueue a sync. */
+    private fun registerAndConnect() {
+        val raw = etBaseUrl.text?.toString()?.trim().orEmpty()
+        if (raw.isBlank()) {
+            toast("Enter a backend URL first")
+            return
+        }
+        val base = ApiConfig.normalizeBaseUrl(raw)
+        etBaseUrl.setText(base)
+        scope.launch {
+            onboardingStatus.text = "Connecting to $base …"
+            val reg: Pair<Boolean, String> = withContext(Dispatchers.IO) {
+                try {
+                    val body = JSONObject().put("device_name", deviceName())
+                    val conn = java.net.URL("$base/auth/register").openConnection() as java.net.HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 20_000
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.doOutput = true
+                    conn.outputStream.use { it.write(body.toString().toByteArray()) }
+                    val code = conn.responseCode
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    conn.disconnect()
+                    if (code !in 200..299) {
+                        false to "HTTP $code: ${text.take(200)}"
+                    } else {
+                        val json = JSONObject(text)
+                        val deviceId = json.getString("device_id")
+                        val token = json.getString("token")
+                        ApiConfig.saveDevice(this@MainActivity, deviceId, token)
+                        ApiConfig.setBaseUrl(this@MainActivity, base)
+                        true to deviceId
+                    }
+                } catch (e: Exception) {
+                    false to (e.message ?: e::class.java.simpleName)
+                }
+            }
+            if (reg.first) {
+                updateOnboardingStatus()
+                toast("Registered & connected: ${reg.second}")
+                MdmSyncWorker.enqueueNow(this@MainActivity)
+                refresh()
+                syncNow()
+            } else {
+                onboardingStatus.text = "Register failed: ${reg.second}"
+                toast("Registration failed: ${reg.second}")
+            }
+        }
+    }
+
+    private fun syncNow() {
+        if (ApiConfig.deviceToken(this).isNullOrBlank()) {
+            onboardingStatus.text = "Not registered — tap Register & Connect first"
+            toast("Not registered yet")
+            return
+        }
+        onboardingStatus.text = "Syncing …"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { SyncEngine.syncOnce(this@MainActivity) }
+            when (res) {
+                is SyncEngine.Result.Success -> {
+                    onboardingStatus.text = "Synced ✓\n${res.summary}"
+                    toast("Sync done")
+                }
+                is SyncEngine.Result.Failure -> {
+                    onboardingStatus.text = "Sync failed: ${res.reason}"
+                    toast("Sync failed: ${res.reason}")
+                }
+            }
+            refresh()
+        }
+    }
+
+    private fun deviceName(): String =
+        android.os.Build.MODEL + " (" + android.os.Build.DEVICE + ")"
 }
