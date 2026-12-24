@@ -25,6 +25,7 @@ import asyncio
 import os
 import re
 import sys
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -126,7 +127,14 @@ def _send_menu(chat_id: int) -> None:
             url,
             json={
                 "chat_id": chat_id,
-                "text": "MDM control menu. Pick an action. For device-specific actions, reply with the device id after the button command, e.g. /lock <device>.",
+                "text": "MDM control menu. Pick an action. "
+                "For device-specific actions, reply with the device id after the command, e.g. /lock <device>, /location <device>.\n\n"
+                "• Devices / Status — LIVE 🟢 Online / 🔴 Offline (last seen Xm ago) badge (3-min window; never just 'registered').\n"
+                "• Lock all / Unlock all — every device.\n"
+                "• Location — last known coords + Maps link; if none, queues a one-shot fetch.\n"
+                "• Start/Stop live location — starts/stops the foreground location service (posts ~30s).\n"
+                "• Usage — today's top-5 apps; if none, queues a one-shot fetch.\n\n"
+                "/location and /usage auto-queue a fetch when no fresh report exists.",
                 "reply_markup": _MENU_KB,
             },
             timeout=10,
@@ -183,6 +191,53 @@ def _all_devices() -> list[dict]:
     )]
 
 
+ONLINE_WINDOW_MIN = 3
+
+
+def _fmt_ago(iso: str | None) -> str:
+    """Human 'Xm ago'/'Yh ago' from an ISO timestamp (UTC)."""
+    if not iso:
+        return "never"
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return iso
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    secs = (datetime.now(timezone.utc) - dt).total_seconds()
+    if secs < 0:
+        return "just now"
+    m = int(secs // 60)
+    if m < 1:
+        return "just now"
+    if m < 60:
+        return f"{m}m ago"
+    h = m // 60
+    return f"{h}h {m % 60}m ago" if h < 24 else f"{h // 24}d ago"
+
+
+def _online_badge(last_seen: str | None) -> str:
+    """Live online/offline indicator based on last_seen (NOT status=registered).
+
+    🟢 Online if last_seen within the last 3 minutes, else 🔴 Offline (last seen Xm ago).
+    """
+    if _last_seen_within_minutes(last_seen, ONLINE_WINDOW_MIN):
+        return "🟢 Online"
+    return f"🔴 Offline (last seen {_fmt_ago(last_seen)})"
+
+
+def _last_seen_within_minutes(iso: str | None, minutes: int) -> bool:
+    if not iso:
+        return False
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds() <= minutes * 60
+
+
 def _cron_from(day: str, hhmm: str) -> str:
     dow = DAY_TO_DOW.get(day.lower())
     if dow is None:
@@ -216,7 +271,7 @@ def _handle_command(chat_id: int, text: str) -> None:
                 return
             lines = ["Devices:"]
             for d in devices:
-                lines.append(f"- {d['device_name']} ({d['device_id']}) status={d['status']}")
+                lines.append(f"- {d['device_name']} ({d['device_id']}) — {_online_badge(d['last_seen'])}")
             _send_message(chat_id, "\n".join(lines))
 
         elif cmd == "/status":
@@ -239,7 +294,8 @@ def _handle_command(chat_id: int, text: str) -> None:
             ).fetchone()["c"]
             msg = (
                 f"Device: {dev['device_name']} ({did})\n"
-                f"Status: {dev['status']}\n"
+                f"Live: {_online_badge(dev['last_seen'])}\n"
+                f"Registered status: {dev['status']}\n"
                 f"Last seen: {dev['last_seen']}\n"
                 f"Queued commands: {pending}\n"
                 f"Active schedules: {sched}"
@@ -298,7 +354,15 @@ def _handle_command(chat_id: int, text: str) -> None:
             try:
                 r = _admin_get(f"/admin/devices/{did}/location")
                 if r.status_code == 404:
-                    _send_message(chat_id, f"No location reported yet for {did}.")
+                    # No fresh report yet: queue a one-shot LOCATION fetch and tell the user.
+                    _queue(did, "LOCATION", chat_id)
+                    _send_message(
+                        chat_id,
+                        f"No location reported yet for {did}. Queued a one-shot location fetch — the phone must upload within ~30s.\n"
+                        f"If it stays empty, the phone needs: Location ON + \"Allow all the time\" (background location), "
+                        f"and the MDM app must be in the foreground at least once to start its location service.\n"
+                        f"Also ensure LocationService runs (v1.2.0).",
+                    )
                     return
                 r.raise_for_status()
                 loc = r.json()
@@ -332,7 +396,13 @@ def _handle_command(chat_id: int, text: str) -> None:
             try:
                 r = _admin_get(f"/admin/devices/{did}/usage")
                 if r.status_code == 404:
-                    _send_message(chat_id, f"No usage reported yet for {did}.")
+                    # No fresh report yet: queue a one-shot REPORT_USAGE fetch and tell the user.
+                    _queue(did, "REPORT_USAGE", chat_id)
+                    _send_message(
+                        chat_id,
+                        f"No usage reported yet for {did}. Queued a one-shot usage fetch — the phone must upload within ~30s.\n"
+                        f"If it stays empty, the phone needs Usage Access ON: Settings > Apps > Special access > Usage access > Allow for com.example.mdm.",
+                    )
                     return
                 r.raise_for_status()
                 data = r.json()
@@ -353,6 +423,8 @@ def _handle_command(chat_id: int, text: str) -> None:
                 "Commands: /devices /status /lock <device|all> /unlock <device|all> "
                 "/schedule <day> <HH:MM> /clear_schedule <device> /location [device] "
                 "/start_live_location [device] /stop_live_location [device] /usage [device]\n"
+                "Devices/Status show a live 🟢/🔴 badge (3-min window). "
+                "/location and /usage auto-queue a fetch when no fresh report exists.\n"
                 "Or tap /menu for buttons.",
             )
 
