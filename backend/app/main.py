@@ -16,7 +16,7 @@ import os
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -80,7 +80,7 @@ class DeviceOut(BaseModel):
 # --------------------------------------------------------------------------- #
 # Dependencies
 # --------------------------------------------------------------------------- #
-def admin_dep(authorization: str = Depends()) -> dict:
+def admin_dep(authorization: Annotated[str, Header()] = "") -> dict:
     """Dependency that requires an admin-scoped JWT from the Authorization header."""
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
