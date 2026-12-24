@@ -92,7 +92,8 @@ anywhere.
 
 ## 7. How the in-app updater works
 
-1. Tap **Check for update** → `GET` `version.json` from the `main` branch.
+1. Tap **Check for update** → fetch `version.json` from the **latest GitHub Release**
+   (API), falling back to the raw `main` copy if the API is unreachable.
 2. If `version_code` ≤ installed `versionCode` → "Up to date".
 3. Otherwise download `apk_url` to cache and compute SHA-256.
 4. Compare with `sha256`. On mismatch → delete APK, show error (no prompt).
@@ -106,9 +107,11 @@ GitHub Release, so the checksum always matches the published artifact.
 ## 8. CI / release checklist
 
 1. Push to `main` → `ci.yml` runs backend pytest + Android debug build on GitHub runners.
-2. Create and push a tag `v1.0.0` → `release.yml` builds a signed release APK, computes
-   `apk-sha256.txt`, generates `version.json`, and attaches all three to the Release.
-3. Confirm the release page contains `app-release.apk`, `apk-sha256.txt`, `version.json`.
+2. Create and push a tag `v1.1.0` → `release.yml` builds a signed release APK, computes
+   `apk-sha256.txt`, generates `version.json` (`version_code` = MAJOR*10000+MINOR*100+PATCH
+   from the tag), and attaches all three to the Release.
+3. Confirm the release page contains `app-release.apk`, `apk-sha256.txt`, `version.json`,
+   and that `version.json.version_code` matches the APK's `versionCode` (CI enforces this).
 
 ## 9. Security notes
 
@@ -117,6 +120,9 @@ GitHub Release, so the checksum always matches the published artifact.
 - Commands are allow-listed (`LOCK`/`UNLOCK`/`STATUS`); unknown commands are rejected.
 - The backend never trusts the client for authorization; admin endpoints require an
   admin-scoped JWT.
+- Telegram bot secrets/tokens come from environment variables only
+  (`TELEGRAM_BOT_TOKEN`, `ALLOWED_TELEGRAM_USER_IDS`, `TELEGRAM_WEBHOOK_SECRET`);
+  none are hardcoded or shipped in the APK. Non-allow-listed users are rejected.
 
 ---
 
@@ -199,3 +205,116 @@ pytest -q
 
 Includes coverage for: create/list/disable/delete schedules, validation of
 cron and command allow-list, admin auth, and `next_run` calculations.
+
+
+---
+
+## 10. Telegram Bot Command Interface (zero-cost remote control)
+
+A Telegram bot lets an allow-listed operator drive the MDM from their phone:
+list devices, check status, queue LOCK (one or all), create a daily LOCK
+schedule, and clear schedules. The bot runs on the **FastAPI backend**; the
+Android side polls the backend for queued commands via `MdmSyncWorker` and
+reports results back. No tokens or user IDs are ever stored in the APK or Git.
+
+### 10.1 Bot setup with @BotFather
+
+1. In Telegram, message **@BotFather** → send `/newbot`.
+2. Give a display name and a username ending in `bot` (e.g. `my_mdm_bot`).
+3. BotFather replies with a **bot token** like `123456789:AA...`. Treat it as a
+   password. Do NOT commit it.
+4. (Optional) `/setcommands` on the bot to publish the command menu.
+
+### 10.2 Backend environment variables
+
+Set these on the backend host (never in Git):
+
+```
+TELEGRAM_BOT_TOKEN=123456789:AA...          # from BotFather
+ALLOWED_TELEGRAM_USER_IDS=111111111,222222222  # your Telegram numeric user IDs (comma-separated)
+TELEGRAM_WEBHOOK_SECRET=<random-string>       # optional; sent by Telegram as a header
+MDM_BASE_URL=http://localhost:8000            # where the bot reaches the MDM API (itself)
+```
+
+Get your numeric user ID by messaging **@userinfobot** (or any bot that echoes it).
+Only IDs listed in `ALLOWED_TELEGRAM_USER_IDS` can issue commands; everyone else
+gets "Not authorized." and is not leaked any data.
+
+### 10.3 Registering the webhook
+
+With the secret configured, register the webhook (Telegram requires HTTPS; use a
+managed TLS endpoint, e.g. a reverse proxy or a hosted PaaS):
+
+```
+curl -X POST "https://<your-host>/telegram/set-webhook" \
+  --data-urlencode "url=https://<your-host>/telegram/webhook"
+```
+
+> If your platform doesn't expose a `/set-webhook` helper, set it in the BotFather
+> or via `https://api.telegram.org/bot<TOKEN>/setWebhook?url=...`. When
+> `TELEGRAM_WEBHOOK_SECRET` is set, Telegram must send the matching
+> `X-Telegram-Bot-Api-Secret-Token` header (set via `setWebhook`'s
+> `secret_token` parameter).
+
+Polling fallback: if you can't do webhooks, run a long-poll loop calling
+`getUpdates` and feeding the same handler; the webhook endpoint is the primary
+path implemented here.
+
+### 10.4 Commands
+
+| Command | What it does |
+|---|---|
+| `/devices` | List registered devices (name, id, status). |
+| `/status [device]` | Status for the last/active device (or `?device=<id\|name>`), incl. queued counts and last command. |
+| `/lock <device\|all>` | Queue `LOCK` for one device (id/name/substring) or all devices. |
+| `/schedule <day> <HH:MM> [device]` | Create a daily `LOCK` schedule for a weekday/time (e.g. `/schedule MON 09:00`). |
+| `/clear_schedule <device>` | Delete all active schedules for a device. |
+
+All commands reply in the same chat (two-way). `/lock` and `/schedule` act on the
+most recent device when no device is given.
+
+### 10.5 Android side: polling sync worker
+
+- `MdmSyncWorker` (WorkManager, ~15 min min interval) calls `GET /device/commands`
+  with the device JWT, executes each command via `CommandRunner` (allow-list
+  `LOCK`/`UNLOCK`/`STATUS`), and POSTs the result to
+  `POST /device/commands/{id}/result`.
+- The device JWT comes from `POST /auth/register` and is stored in
+  `ApiConfig` (SharedPreferences). Configure the backend base URL in app settings
+  (default emulator/localhost `http://10.0.2.2:8000` / `http://127.0.0.1:8000`).
+- Commands the phone cannot execute are reported as `failed` and retried next cycle
+  only if the worker returns `retry` (currently per-batch).
+
+### 10.6 Reboot & battery-optimization tips (important for schedules/alarms)
+
+Schedules and alarms are lost/weak across reboots and aggressive battery managers.
+
+- **Reboot persistence:** `BootReceiver` (BOOT_COMPLETED, TIME_SET,
+  TIMEZONE_CHANGED) re-arms the schedule from `SharedPreferences` via
+  `BootSchedule`. The `RECEIVE_BOOT_COMPLETED` permission is declared and the
+  receiver is non-exported. No action needed for normal reboots.
+- **Battery optimization (Android 11+):** disable battery optimization for the app:
+  Settings → Battery → App battery usage → **Unrestricted** (or "Don't optimize").
+- **Oppo / ColorOS (realme, OnePlus):**
+  1. Settings → Battery → **Battery optimization** → find the app → **Don't optimize**.
+  2. Settings → App → **Auto-start** → enable the app (allow background activity).
+  3. Settings → Battery → **App power management** → set the app to **Manage
+     manually** / **Allow background activity** (ColorOS).
+  4. In the app's notification permission, enable notifications (schedule
+     reminders use a high-importance channel).
+  5. Some ColorOS builds: "Protect app" / "Lock" the app in the recent-apps view
+     to prevent cleanup.
+- **Xiaomi/MIUI, Samsung, Huawei:** similar — disable auto-start/background
+  restriction and set battery to unrestricted so alarms/receivers fire reliably.
+- Exact alarms need the `SCHEDULE_EXACT_ALARM`/alarm access on Android 12+; if
+  denied, the app falls back to inexact delivery (still fires, possibly delayed).
+
+### 10.7 Tests
+
+```
+cd backend && pytest -q        # includes test_telegram.py (allowlist, secret,
+                              # all commands, /clear_schedule DB effect)
+cd android && ./gradlew testDebugUnitTest   # includes BootScheduleTest (boot
+                                            # re-arm + manifest wiring),
+                                            # ApiConfigTest
+```
