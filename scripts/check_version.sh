@@ -13,12 +13,35 @@ if [ ! -f "$APK" ]; then
 fi
 
 # Extract versionCode and versionName via aapt2/aapt
-if command -v aapt2 >/dev/null 2>&1; then
-  BADGING="$(aapt2 dump badging "$APK")"
-elif command -v aapt >/dev/null 2>&1; then
-  BADGING="$(aapt dump badging "$APK")"
+# Locate aapt2/aapt and echo a FULL PATH. Prefer the SDK build-tools (matches
+# the APK's build tools), then cmdline-tools, then PATH.
+find_aapt() {
+  local root bt ca
+  for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "/usr/lib/android-sdk"; do
+    [ -n "$root" ] || continue
+    bt="$(ls -1 "$root"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)"
+    [ -n "$bt" ] && [ -x "$bt" ] && { echo "$bt"; return; }
+    ca="$(ls -1 "$root"/cmdline-tools/*/bin/aapt2 2>/dev/null | sort -V | tail -1)"
+    [ -n "$ca" ] && [ -x "$ca" ] && { echo "$ca"; return; }
+    ca="$(ls -1 "$root"/cmdline-tools/latest/bin/aapt 2>/dev/null | head -1)"
+    [ -n "$ca" ] && [ -x "$ca" ] && { echo "$ca"; return; }
+  done
+  # last resort: PATH
+  if command -v aapt2 >/dev/null 2>&1 && [ -x "$(command -v aapt2)" ]; then command -v aapt2; return; fi
+  if command -v aapt >/dev/null 2>&1 && [ -x "$(command -v aapt)" ]; then command -v aapt; return; fi
+  return 1
+}
+
+AAPT_BIN="$(find_aapt || true)"
+if [ -z "$AAPT_BIN" ]; then
+  echo "::error::neither aapt nor aapt2 found (checked SDK and PATH)"
+  exit 1
+fi
+
+if [ -x "$AAPT_BIN" ]; then
+  BADGING="$("$AAPT_BIN" dump badging "$APK")"
 else
-  echo "::error::neither aapt nor aapt2 found"
+  echo "::error::aapt binary not executable: $AAPT_BIN"
   exit 1
 fi
 
