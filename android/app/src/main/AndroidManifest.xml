@@ -69,6 +69,20 @@
             android:exported="false" />
 
         <!--
+            Re-registers the scheduled lock after a device reboot / time change.
+            Non-exported: only the system can deliver BOOT_COMPLETED/TIME_* here.
+        -->
+        <receiver
+            android:name=".schedule.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <!--
             Periodic re-sync of device status / queued commands runs through
             MdmSyncWorker (WorkManager), see MdmApp.kt. No foreground service
             is required for the periodic sync.
