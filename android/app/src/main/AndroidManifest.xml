@@ -82,6 +82,17 @@
             android:foregroundServiceType="location" />
 
         <!--
+            Foreground WebSocket sync service (foregroundServiceType="dataSync").
+            Holds an OkHttp WebSocket to /ws/device for INSTANT command delivery
+            (auto-reconnect + backoff). MdmSyncWorker (WorkManager) is the pull
+            fallback. Started on registration / app start when registered.
+        -->
+        <service
+            android:name=".sync.SyncForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!--
             BroadcastReceiver that fires when the scheduled lock alarm triggers.
             Declared non-exported (only our AlarmManager can reach it).
         -->

@@ -17,10 +17,11 @@ import os
 import secrets
 import sqlite3
 import time
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
@@ -145,7 +146,7 @@ def register(req: RegisterRequest):
 
 
 @app.post("/admin/devices/{device_id}/commands", response_model=CommandResponse, status_code=202)
-def queue_command(device_id: str, req: CommandRequest, _admin: dict = Depends(admin_dep)):
+async def queue_command(device_id: str, req: CommandRequest, _admin: dict = Depends(admin_dep)):
     db = get_db()
     row = db.execute("SELECT device_id FROM devices WHERE device_id = ?", (device_id,)).fetchone()
     if row is None:
@@ -164,6 +165,15 @@ def queue_command(device_id: str, req: CommandRequest, _admin: dict = Depends(ad
         (command_id, device_id, req.command, "admin", now),
     )
     db.commit()
+
+    # Instant push over any open device WebSocket (<1s). The DB row stays as the
+    # polling fallback if no socket is connected.
+    await _push_to_device(device_id, {
+        "type": "command",
+        "command_id": command_id,
+        "command": req.command,
+        "created_at": now,
+    })
     return CommandResponse(command_id=command_id, device_id=device_id, command=req.command,
                           status="queued", created_at=now)
 
@@ -199,9 +209,111 @@ class CommandResultRequest(BaseModel):
     detail: str | None = None
 
 
+# In-memory registry of live device WebSocket connections (device_id -> set of sockets).
+# Used to push commands instantly (<1s) instead of waiting for the poll interval.
+# Single uvicorn worker assumed; if you scale workers, switch to Redis pub/sub.
+ACTIVE_WS: dict[str, set[WebSocket]] = {}
+WS_LOCK = asyncio.Lock()
+WS_HEARTBEAT_SEC = 15
+
+
+async def _push_to_device(device_id: str, payload: dict) -> int:
+    """Send a JSON command to all open WS connections for a device. Returns sent count."""
+    async with WS_LOCK:
+        sockets = list(ACTIVE_WS.get(device_id, set()))
+    if not sockets:
+        return 0
+    sent = 0
+    for ws in sockets:
+        try:
+            await ws.send_json(payload)
+            sent += 1
+        except Exception:
+            # stale socket; drop it
+            async with WS_LOCK:
+                ACTIVE_WS.get(device_id, set()).discard(ws)
+    return sent
+
+
+@app.websocket("/ws/device")
+async def ws_device(ws: WebSocket, token: str | None = Query(default=None)):
+    """Device WebSocket (instant command channel). Auth via Authorization: Bearer
+    or ?token=. On connect/updates last_seen; heartbeats keep it alive. Commands
+    are pushed here in real-time (with /device/commands polling as fallback)."""
+    await ws.accept()
+    device_id: str | None = None
+    try:
+        # Resolve token from header or query param.
+        auth = ws.headers.get("authorization", "")
+        scheme, _, bearer = auth.partition(" ")
+        if scheme.lower() == "bearer" and bearer:
+            jwt_token = bearer
+        else:
+            jwt_token = token or ""
+        if not jwt_token:
+            await ws.close(code=4401)
+            return
+        payload = decode_token(jwt_token)
+        if payload.get("scope") != "device":
+            await ws.close(code=4403)
+            return
+        device_id = payload["sub"]
+
+        # Register connection + touch last_seen.
+        async with WS_LOCK:
+            ACTIVE_WS.setdefault(device_id, set()).add(ws)
+        db = get_db()
+        db.execute("UPDATE devices SET last_seen=? WHERE device_id=?",
+                   (datetime.now(timezone.utc).isoformat(), device_id))
+        db.commit()
+        await ws.send_json({"type": "hello", "device_id": device_id, "transport": "websocket"})
+
+        # Heartbeat: keep alive + refresh last_seen so /devices shows accurate Online.
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(WS_HEARTBEAT_SEC)
+                try:
+                    db = get_db()
+                    db.execute("UPDATE devices SET last_seen=? WHERE device_id=?",
+                               (datetime.now(timezone.utc).isoformat(), device_id))
+                    db.commit()
+                    await ws.send_json({"type": "ping"})
+                except Exception:
+                    return
+
+        hb = asyncio.create_task(heartbeat())
+        # Drain any client -> server messages (mostly pings/acks); ignore unknown.
+        while True:
+            msg = await ws.receive_json()
+            # Client could ack; nothing required. Update last_seen on any activity.
+            db = get_db()
+            db.execute("UPDATE devices SET last_seen=? WHERE device_id=?",
+                       (datetime.now(timezone.utc).isoformat(), device_id))
+            db.commit()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        if device_id:
+            async with WS_LOCK:
+                ACTIVE_WS.get(device_id, set()).discard(ws)
+            try:
+                db = get_db()
+                db.execute("UPDATE devices SET last_seen=? WHERE device_id=?",
+                           (datetime.now(timezone.utc).isoformat(), device_id))
+                db.commit()
+            except Exception:
+                pass
+        try:
+            hb.cancel()
+        except Exception:
+            pass
+
+
 @app.get("/device/commands")
 def get_pending_commands(_device: dict = Depends(device_dep)):
-    """Return queued commands for the calling device."""
+    """Return queued commands for the calling device (polling fallback)."""
     device_id = _device["sub"]
     db = get_db()
     rows = db.execute(

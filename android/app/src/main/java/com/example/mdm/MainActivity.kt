@@ -14,6 +14,7 @@ import com.example.mdm.admin.MdmAdminController
 import com.example.mdm.schedule.ScheduledLock
 import com.example.mdm.sync.ApiConfig
 import com.example.mdm.sync.MdmSyncWorker
+import com.example.mdm.sync.SyncForegroundService
 import com.example.mdm.sync.SyncEngine
 import com.example.mdm.update.UpdateChecker
 import kotlinx.coroutines.CoroutineScope
@@ -87,6 +88,12 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnGrantPermissions).setOnClickListener { grantPermissions() }
         updateLocationUsageStatus()
+
+        // If already registered, (re)start the WebSocket foreground service so
+        // commands arrive instantly even when this app is in the background.
+        if (ApiConfig.deviceToken(this).isNullOrBlank().not()) {
+            SyncForegroundService.start(this)
+        }
 
         refresh()
     }
@@ -322,6 +329,7 @@ class MainActivity : AppCompatActivity() {
                 updateOnboardingStatus()
                 toast("Registered & connected: ${reg.second}")
                 MdmSyncWorker.enqueueNow(this@MainActivity)
+                SyncForegroundService.start(this@MainActivity) // instant WS channel
                 refresh()
                 syncNow()
             } else {
