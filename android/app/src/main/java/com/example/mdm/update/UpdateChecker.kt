@@ -13,15 +13,21 @@ import java.security.MessageDigest
 import java.util.Base64
 
 /**
- * In-app updater that reads version.json from the GitHub release/branch,
- * compares versionCode, downloads the APK and verifies its SHA-256 before
- * prompting the user to install. No checksum match -> no install prompt.
+ * In-app updater. Reads version.json from the LATEST GitHub Release (where
+ * release.yml publishes it), compares versionCode, downloads the APK and
+ * verifies its SHA-256 before prompting the user to install. No checksum match
+ * -> no install prompt. Falls back to raw main/version.json if the release API
+ * is unreachable (e.g. between releases).
  */
 class UpdateChecker(private val context: Context) {
 
     companion object {
         private const val TAG = "UpdateChecker"
-        private const val BASE = "https://raw.githubusercontent.com/brahmanand82727-debug/my-mdm-mvp/main"
+        private const val REPO = "brahmanand82727-debug/my-mdm-mvp"
+        private const val LATEST_RELEASE_API =
+            "https://api.github.com/repos/$REPO/releases/latest"
+        private const val RAW_MAIN =
+            "https://raw.githubusercontent.com/$REPO/main/version.json"
     }
 
     data class UpdateInfo(
@@ -42,7 +48,9 @@ class UpdateChecker(private val context: Context) {
                 @Suppress("DEPRECATION")
                 pi.versionCode.toLong()
             }.getOrDefault(1L)
-            val body = httpGet("$BASE/version.json")
+            // Prefer the latest release's version.json asset; fall back to raw main.
+            val body = runCatching { fetchReleaseVersionJson() }
+                .getOrNull() ?: httpGet(RAW_MAIN)
             val json = JSONObject(body)
             val remoteCode = json.getInt("version_code")
             if (remoteCode <= localCode) {
@@ -108,11 +116,40 @@ class UpdateChecker(private val context: Context) {
             .onFailure { Log.w(TAG, "installer launch failed (unknown sources?)", it) }
     }
 
-    private fun httpGet(url: String): String {
+    /**
+     * Fetches version.json from the latest GitHub release's assets. Returns null
+     * if the API call or the asset download fails so callers can fall back.
+     */
+    private fun fetchReleaseVersionJson(): String? {
+        val api = httpGet(LATEST_RELEASE_API, token = null)
+        val release = JSONObject(api)
+        val assets = release.optJSONArray("assets") ?: return null
+        val url: String? = (0 until assets.length())
+            .mapNotNull { assets.getJSONObject(it).optString("name") }
+            .firstOrNull { it == "version.json" }
+            ?.let { name ->
+                (0 until assets.length())
+                    .map { assets.getJSONObject(it) }
+                    .first { it.optString("name") == name }
+                    .optString("browser_download_url")
+            }
+        if (url.isNullOrBlank()) return null
+        return httpGet(url)
+    }
+
+    private fun httpGet(url: String, token: String? = null): String {
         val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
         conn.requestMethod = "GET"
         conn.connectTimeout = 10_000
-        conn.readTimeout = 10_000
+        conn.readTimeout = 15_000
+        // GitHub API requires a User-Agent and (optionally) an auth token.
+        conn.setRequestProperty("User-Agent", "my-mdm-mvp-updater")
+        token?.let { conn.setRequestProperty("Authorization", "Bearer $it") }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            conn.disconnect()
+            throw IllegalStateException("HTTP $code for $url")
+        }
         return conn.inputStream.bufferedReader().use { it.readText() }
     }
 }

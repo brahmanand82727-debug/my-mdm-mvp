@@ -60,34 +60,34 @@ jobs:
 
       - name: Prepare keystore
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          if [ -z "${KEYSTORE_BASE64}" ]; then
-            echo "::error::Missing secret KEYSTORE_BASE64. Refusing to build a signed release without a keystore."
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "::error::Missing secret ANDROID_KEYSTORE_BASE64. Refusing to build a signed release without a keystore."
             exit 1
           fi
-          echo "${KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/keystore.jks"
           echo "Keystore ready (password not echoed)."
 
       - name: Build signed release APK
         working-directory: android
         env:
-          KEYSTORE_PATH: ${{ runner.temp }}/keystore.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/keystore.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${KEYSTORE_PASSWORD}" ] || [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PASSWORD}" ]; then
-            echo "::error::Missing keystore signing secrets (KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD)."
+          if [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "::error::Missing keystore signing secrets (ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS/ANDROID_KEY_PASSWORD)."
             exit 1
           fi
           ./gradlew --no-daemon clean assembleRelease \
-            -Pandroid.injected.signing.store.file="${KEYSTORE_PATH}" \
-            -Pandroid.injected.signing.store.password="${KEYSTORE_PASSWORD}" \
-            -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \
-            -Pandroid.injected.signing.key.password="${KEY_PASSWORD}"
+            -Pandroid.injected.signing.store.file="${ANDROID_KEYSTORE_PATH}" \
+            -Pandroid.injected.signing.store.password="${ANDROID_KEYSTORE_PASSWORD}" \
+            -Pandroid.injected.signing.key.alias="${ANDROID_KEY_ALIAS}" \
+            -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD}"
 
       - name: Compute SHA-256
         run: |
@@ -107,6 +107,7 @@ jobs:
           SHA=$(cat apk-sha256.txt)
           APK_URL="https://github.com/brahmanand82727-debug/my-mdm-mvp/releases/download/${TAG}/app-release.apk"
           python3 -c "import json, sys; json.dump({'latest_version': sys.argv[1], 'version_code': int(sys.argv[2]), 'apk_url': sys.argv[3], 'sha256': sys.argv[4]}, open('version.json','w'), indent=2)" "$TAG" "$CODE" "$APK_URL" "$SHA"
+          python3 -c "import json,sys; d=json.load(open('version.json')); assert d['latest_version']==sys.argv[1], 'version mismatch'; print('version.json OK:', d['latest_version'], 'code=', d['version_code'])" "$TAG"
           cat version.json
 
       - name: Upload to GitHub Release
