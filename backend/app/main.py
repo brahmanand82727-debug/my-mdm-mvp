@@ -12,7 +12,10 @@ executes them via FCM (signed JSON) or a polling sync. No SMS parsing.
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -22,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status, WebSocket, WebSocketDisconnect, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
@@ -34,8 +37,12 @@ from .db import init_db, get_db, upsert_device_health, get_device_health, audit_
 from .security import create_access_token, decode_token
 from .scheduler import CronError, next_run
 from .telegram import router as telegram_router
+from .alerts import (alerts_enabled, evaluate_low_battery, run_offline_sweep,
+                    SWEEP_INTERVAL_SEC)
 
 ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"}
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Device authorization (Phase 2B PR #3): revocation / approval / token_version
@@ -122,9 +129,32 @@ async def _lifespan(_: FastAPI):
         start_polling()
     except Exception as exc:  # pragma: no cover - defensive
         print(f"telegram polling: failed to start: {exc}")
+    # Phase 4 PR A: offline sweep only when ALERTS_ENABLED=true, off the event loop
+    # (sync network calls in a thread), cancelled cleanly on shutdown.
+    sweep_task = None
+    if alerts_enabled():
+        async def _sweep_loop():
+            import asyncio as _a
+            while True:
+                try:
+                    await _a.to_thread(run_offline_sweep)
+                except Exception:  # pragma: no cover - defensive
+                    pass
+                await _a.sleep(SWEEP_INTERVAL_SEC)
+
+        try:
+            sweep_task = asyncio.create_task(_sweep_loop())
+        except Exception:  # pragma: no cover
+            sweep_task = None
     try:
         yield
     finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            try:
+                await sweep_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         try:
             stop_polling()
         except Exception:  # pragma: no cover
@@ -464,7 +494,138 @@ def report_device_health(req: DeviceHealthReport, device: dict = Depends(device_
     # If the report was stale, reflect the stored (newer) snapshot.
     if status_ == "stale":
         return _health_out(row, row["received_at"])
+    # Phase 4 PR A: post-ingest low-battery alert (non-blocking; failures never
+    # break the response). Device identity comes from the verified JWT.
+    try:
+        dev_row = db.execute(
+            "SELECT status FROM devices WHERE device_id = ?", (device_id,)
+        ).fetchone()
+        if dev_row is not None and dev_row["status"] != "revoked":
+            evaluate_low_battery(
+                db, device_id,
+                int(row["battery_percent"]), row["charging_state"],
+            )
+            db.commit()
+    except Exception:  # pragma: no cover - alerting must never break ingest
+        logger.warning("low-battery evaluation failed (ignored)", exc_info=True)
     return _health_out(row, received_at)
+
+
+@app.get("/admin/reports/summary")
+def admin_reports_summary(format: str = Query("json", pattern="^(json|csv)$"),
+                          _admin: dict = Depends(admin_dep)):
+    """Phase 4 PR A: on-demand summary report (admin-only). Reuses overview,
+    device/health, command, and audit data. JSON default; optional in-memory CSV
+    with formula-injection neutralization on untrusted string fields."""
+    db = get_db()
+    try:
+        total = db.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=ONLINE_WINDOW_SEC)).isoformat()
+        online = db.execute(
+            "SELECT COUNT(*) FROM devices WHERE last_seen >= ?", (cutoff,)
+        ).fetchone()[0]
+        low_batt = db.execute(
+            "SELECT COUNT(*) FROM device_health WHERE battery_percent < 20"
+        ).fetchone()[0]
+        pending = db.execute(
+            "SELECT COUNT(*) FROM commands WHERE status = 'queued'"
+        ).fetchone()[0]
+
+        # Command counts by status
+        cmd_rows = db.execute(
+            "SELECT status, COUNT(*) AS n FROM commands GROUP BY status"
+        ).fetchall()
+        commands_by_status = {r["status"]: r["n"] for r in cmd_rows}
+
+        # Recent audit count
+        audit_total = db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+
+        # Per-device health snapshot
+        device_rows = db.execute(
+            "SELECT d.device_id, d.device_name, d.model, d.android_version, "
+            "       d.status, d.last_seen, "
+            "       h.battery_percent, h.charging_state, h.network_type, "
+            "       h.observed_at "
+            "FROM devices d LEFT JOIN device_health h ON h.device_id = d.device_id "
+            "ORDER BY d.last_seen DESC"
+        ).fetchall()
+        devices = [
+            {
+                "device_id": r["device_id"],
+                "device_name": r["device_name"],
+                "model": r["model"],
+                "android_version": r["android_version"],
+                "status": r["status"],
+                "last_seen": r["last_seen"],
+                "battery_percent": r["battery_percent"],
+                "charging_state": r["charging_state"],
+                "network_type": r["network_type"],
+                "observed_at": r["observed_at"],
+            }
+            for r in device_rows
+        ]
+
+        if format == "csv":
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow([
+                "device_id", "device_name", "model", "android_version", "status",
+                "last_seen", "battery_percent", "charging_state", "network_type",
+                "observed_at",
+            ])
+            for d in devices:
+                writer.writerow([
+                    _csv_safe(d["device_id"]), _csv_safe(d["device_name"]),
+                    _csv_safe(d["model"]), _csv_safe(d["android_version"]),
+                    d["status"], d["last_seen"],
+                    "" if d["battery_percent"] is None else d["battery_percent"],
+                    d["charging_state"] or "", d["network_type"] or "",
+                    d["observed_at"] or "",
+                ])
+            # Include totals as a trailing summary row set (kept simple).
+            writer.writerow([])
+            writer.writerow(["summary"])
+            writer.writerow(["total_devices", total])
+            writer.writerow(["online_devices", online])
+            writer.writerow(["devices_below_20_battery", low_batt])
+            writer.writerow(["pending_commands", pending])
+            writer.writerow(["audit_total", audit_total])
+            csv_text = buf.getvalue()
+            return Response(
+                content=csv_text,
+                media_type="text/csv",
+                headers={
+                    "Content-Disposition": 'attachment; filename="mdm-summary.csv"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        return {
+            "generated_at": now.isoformat(),
+            "totals": {
+                "total_devices": total,
+                "online_devices": online,
+                "offline_devices": max(0, total - online),
+                "devices_below_20_battery": low_batt,
+                "pending_commands": pending,
+                "audit_total": audit_total,
+            },
+            "commands_by_status": commands_by_status,
+            "devices": devices,
+        }
+    finally:
+        db.close()
+
+
+def _csv_safe(value) -> str:
+    """Neutralize CSV/Excel formula injection on untrusted string fields."""
+    if value is None:
+        return ""
+    s = str(value)
+    if s[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
 
 
 @app.get("/admin/overview")
