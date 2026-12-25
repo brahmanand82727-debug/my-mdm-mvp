@@ -40,15 +40,3 @@ def decode_token(token: str) -> dict:
         return jwt.decode(token, _admin_secret(), algorithms=[ALG])
     except jwt.PyJWTError as exc:  # noqa: BLE001
         raise ValueError(f"invalid token: {exc}") from exc
-
-
-def verify_password(password: str, hashed: str) -> bool:
-    import hashlib
-
-    return hashlib.sha256(password.encode()).hexdigest() == hashed
-
-
-def hash_password(password: str) -> str:
-    import hashlib
-
-    return hashlib.sha256(password.encode()).hexdigest()

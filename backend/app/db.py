@@ -72,34 +72,6 @@ CREATE TABLE IF NOT EXISTS audit (
 """
 
 
-def _migrate_expand_command_check() -> None:
-    """SQLite can't ALTER a CHECK; rebuild commands/schedules if they still
-    carry the old 3-value constraint. Idempotent."""
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute("BEGIN")
-        rows = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='commands'").fetchall()
-        old = bool(rows) and "START_LIVE_LOCATION" not in (rows[0][0] or "")
-        if old:
-            conn.execute("ALTER TABLE commands RENAME TO commands_old")
-            conn.execute(SCHEMA.split("CREATE TABLE IF NOT EXISTS device_data")[0])  # commands+schedules new
-            conn.execute("INSERT INTO commands SELECT * FROM commands_old")
-            conn.execute("DROP TABLE commands_old")
-            # schedules rebuild
-            srows = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='schedules'").fetchall()
-            if srows and "START_LIVE_LOCATION" not in (srows[0][0] or ""):
-                conn.execute("ALTER TABLE schedules RENAME TO schedules_old")
-                conn.execute(SCHEMA.split("CREATE TABLE IF NOT EXISTS device_data")[0])
-                conn.execute("INSERT INTO schedules SELECT * FROM schedules_old")
-                conn.execute("DROP TABLE schedules_old")
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
 def _table_sql(conn: sqlite3.Connection, name: str) -> str:
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
     return row[0] if row else ""
