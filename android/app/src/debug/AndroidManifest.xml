@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug build-type overlay (Phase 2B PR #1).
+     Replaces android:networkSecurityConfig from the main manifest with the debug
+     overlay config that permits cleartext ONLY for localhost / 127.0.0.1 /
+     10.0.2.2 / 192.168.1.7. tools:replace is required because the main manifest
+     also declares android:networkSecurityConfig. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application
+        android:networkSecurityConfig="@xml/network_security_config"
+        tools:replace="android:networkSecurityConfig" />
+</manifest>

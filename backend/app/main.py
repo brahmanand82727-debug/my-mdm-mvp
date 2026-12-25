@@ -29,7 +29,7 @@ from .telegram import router as telegram_router, start_polling, stop_polling
 from pydantic import BaseModel, Field
 
 from .db import init_db, get_db, upsert_device_health, get_device_health, audit_page, audit_count
-from .security import create_access_token, decode_token, hash_password, verify_password
+from .security import create_access_token, decode_token
 from .scheduler import CronError, next_run
 from .telegram import router as telegram_router
 
