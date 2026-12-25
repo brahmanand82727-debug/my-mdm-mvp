@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Release posture (Phase 2B PR #1): ALL cleartext HTTP disabled, including LAN IPs.
-     Future release APKs require HTTPS (https:// or WSS). Do not add cleartext exceptions here. -->
+<!-- Release posture: cleartext HTTP allowed ONLY for the local LAN MDM server
+     (192.168.1.7) during pre-cloud local mode. All other cleartext stays disabled.
+     Phase 5 (Cloud/HTTPS) will drop this exception. -->
 <network-security-config xmlns:android="http://schemas.android.com/apk/res/android">
     <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.1.7</domain>
+    </domain-config>
 </network-security-config>
