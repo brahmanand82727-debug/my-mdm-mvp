@@ -69,6 +69,22 @@ CREATE TABLE IF NOT EXISTS audit (
     actor      TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- Durable Telegram update dedup / processing ledger (Phase 2B PR #2).
+-- Stores ONLY operational metadata — never raw message payloads, chat IDs, or
+-- tokens. States: received / processing / processed / failed.
+CREATE TABLE IF NOT EXISTS telegram_updates (
+    update_id     INTEGER PRIMARY KEY,
+    state         TEXT NOT NULL DEFAULT 'received'
+                  CHECK (state IN ('received','processing','processed','failed')),
+    received_at   TEXT NOT NULL,
+    processing_at TEXT,
+    finished_at   TEXT,
+    attempt       INTEGER NOT NULL DEFAULT 1,
+    last_error    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_telegram_updates_state_finished
+    ON telegram_updates(state, finished_at);
 """
 
 
@@ -125,8 +141,14 @@ def init_db() -> None:
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
+    # Bounded wait for writers so atomic BEGIN IMMEDIATE dedup claims don't
+    # immediately fail with SQLITE_BUSY under concurrent duplicates.
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error:
+        pass
     return conn
 
 

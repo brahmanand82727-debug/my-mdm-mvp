@@ -358,6 +358,20 @@ def admin_audit(
     }
 
 
+def _dedup_stuck_count() -> int:
+    """Count unresolved (received/processing) telegram_updates for operator
+    reconciliation. Never triggers auto-retry. Returns -1 on DB error."""
+    try:
+        from . import update_dedup as _dedup
+        conn = get_db()
+        try:
+            return _dedup.stuck_processing_count(conn)
+        finally:
+            conn.close()
+    except Exception:
+        return -1
+
+
 @app.get("/admin/system-health")
 def admin_system_health(_admin: dict = Depends(admin_dep)):
     """Operational health. Unavailable metrics are reported as unknown."""
@@ -379,19 +393,40 @@ def admin_system_health(_admin: dict = Depends(admin_dep)):
         "SELECT COUNT(*) FROM commands WHERE status = 'queued'"
     ).fetchone()[0] if db_ok else "unknown"
 
-    # Telegram mode: reliably observable only via configured flags; do not
-    # claim polling is healthy from API health.
+    # Telegram: SEPARATE configured mode from actual runtime state.
+    # Never infer "running" from env alone; worker state comes from the real task.
     telegram_mode = "unknown"
+    telegram_block = None
     try:
-        import os as _os
-        if _os.environ.get("TELEGRAM_WEBHOOK_URL"):
-            telegram_mode = "webhook"
-        elif _os.environ.get("TELEGRAM_USE_POLLING", "").lower() in ("1", "true", "yes"):
+        from . import telegram_transport as _tt
+
+        rt = _tt.runtime()
+        cfg_mode = rt.configured_mode()
+        # Backward-compatible top-level key: reflect actual runtime, not just env.
+        # If the polling worker is live, telegram_mode == "polling"; else configured
+        # mode (webhook/disabled) or "unconfigured" when nothing is configured.
+        worker_live = rt.polling_worker_active()
+        if worker_live and rt.runtime_state() == "running":
             telegram_mode = "polling"
+        elif cfg_mode == "webhook":
+            telegram_mode = "webhook"
+        elif cfg_mode == "polling":
+            telegram_mode = "polling"  # configured but not live -> still polling config
+        elif cfg_mode == "disabled":
+            telegram_mode = "disabled"
         else:
             telegram_mode = "unconfigured"
+
+        # stuck unresolved updates for operator reconciliation (never auto-retried).
+        try:
+            stuck = _dedup_stuck_count()
+        except Exception:
+            stuck = -1
+        telegram_block = rt.health(stuck_processing=stuck)
+        # Remove internal helper key from the public block.
+        telegram_block.pop("mode_reason", None)
     except Exception:
-        telegram_mode = "unknown"
+        telegram_block = None
 
     return {
         "api": "ok" if db_ok else "degraded",
@@ -399,6 +434,11 @@ def admin_system_health(_admin: dict = Depends(admin_dep)):
         "active_websocket_connections": active_ws,
         "pending_command_queue": pending,
         "telegram_mode": telegram_mode,
+        "telegram": telegram_block if telegram_block is not None else {
+            "configured_mode": "unknown",
+            "runtime_state": "unknown",
+            "remote_webhook_status": "remote_unknown",
+        },
     }
 
 
