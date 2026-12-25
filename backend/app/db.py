@@ -89,6 +89,19 @@ CREATE TABLE IF NOT EXISTS telegram_updates (
 );
 CREATE INDEX IF NOT EXISTS idx_telegram_updates_state_finished
     ON telegram_updates(state, finished_at);
+
+-- Proactive alert state (Phase 4 PR A): cooldown/hysteresis ledger for
+-- low-battery and offline alerts. One row per (device_id, alert_type). Only
+-- operational metadata (no tokens, chat IDs, or message payloads).
+CREATE TABLE IF NOT EXISTS device_alerts (
+    device_id       TEXT NOT NULL,
+    alert_type      TEXT NOT NULL CHECK (alert_type IN ('low_battery','offline')),
+    first_fired_at  TEXT NOT NULL,
+    last_fired_at   TEXT NOT NULL,
+    last_state      TEXT NOT NULL,
+    cooldown_until  TEXT NOT NULL,
+    PRIMARY KEY (device_id, alert_type)
+);
 """
 
 
