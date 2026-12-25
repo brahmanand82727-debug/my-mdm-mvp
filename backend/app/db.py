@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS commands (
     command_id  TEXT PRIMARY KEY,
     device_id   TEXT NOT NULL REFERENCES devices(device_id),
-    command     TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE')),
+    command     TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE','REPORT_HEALTH')),
     status      TEXT NOT NULL DEFAULT 'queued',
     created_at  TEXT NOT NULL,
     executed_at TEXT
@@ -30,11 +30,24 @@ CREATE TABLE IF NOT EXISTS commands (
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id TEXT PRIMARY KEY,
     device_id   TEXT NOT NULL REFERENCES devices(device_id),
-    command     TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE')),
+    command     TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE','REPORT_HEALTH')),
     -- Cron-style 5-field expression: minute hour dom month dow
     cron        TEXT NOT NULL,
     enabled     INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT NOT NULL
+);
+
+-- Latest device health snapshot (one row per device; upserted on each report).
+-- observed_at = client time of collection (UTC); received_at = server ingest (UTC).
+CREATE TABLE IF NOT EXISTS device_health (
+    device_id      TEXT PRIMARY KEY REFERENCES devices(device_id),
+    battery_percent INTEGER NOT NULL CHECK (battery_percent BETWEEN 0 AND 100),
+    charging_state TEXT NOT NULL CHECK (charging_state IN ('charging','discharging','full','unknown')),
+    network_type   TEXT NOT NULL CHECK (network_type IN ('wifi','cellular','offline','other','unknown')),
+    android_version TEXT,
+    sdk_int        INTEGER,
+    observed_at    TEXT NOT NULL,
+    received_at    TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status);
@@ -98,7 +111,7 @@ def _rebuild_commands(conn: sqlite3.Connection) -> None:
         "CREATE TABLE commands ("
         " command_id TEXT PRIMARY KEY,"
         " device_id TEXT NOT NULL REFERENCES devices(device_id),"
-        " command TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE')),"
+        " command TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE','REPORT_HEALTH')),"
         " status TEXT NOT NULL DEFAULT 'queued',"
         " created_at TEXT NOT NULL,"
         " executed_at TEXT)"
@@ -113,7 +126,7 @@ def _rebuild_schedules(conn: sqlite3.Connection) -> None:
         "CREATE TABLE schedules ("
         " schedule_id TEXT PRIMARY KEY,"
         " device_id TEXT NOT NULL REFERENCES devices(device_id),"
-        " command TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE')),"
+        " command TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE','REPORT_HEALTH')),"
         " cron TEXT NOT NULL,"
         " enabled INTEGER NOT NULL DEFAULT 1,"
         " created_at TEXT NOT NULL)"
@@ -126,10 +139,11 @@ def init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.executescript(SCHEMA)
-        # Migrate legacy 3-value CHECK constraints (idempotent).
-        if "START_LIVE_LOCATION" not in _table_sql(conn, "commands"):
+        # Migrate legacy CHECK constraints (idempotent): rebuild if REPORT_HEALTH
+        # is not present (covers both the old 3-value and the pre-2A schema).
+        if "REPORT_HEALTH" not in _table_sql(conn, "commands"):
             _rebuild_commands(conn)
-        if "START_LIVE_LOCATION" not in _table_sql(conn, "schedules"):
+        if "REPORT_HEALTH" not in _table_sql(conn, "schedules"):
             _rebuild_schedules(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_device ON schedules(device_id, enabled)")
@@ -142,3 +156,83 @@ def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# ---------------------------------------------------------------------------
+# Device health (latest-state per device) + audit read helpers (Phase 2A)
+# ---------------------------------------------------------------------------
+
+def upsert_device_health(
+    conn: sqlite3.Connection,
+    device_id: str,
+    battery_percent: int,
+    charging_state: str,
+    network_type: str,
+    android_version: str | None,
+    sdk_int: int | None,
+    observed_at: str,
+    received_at: str,
+) -> str:
+    """Insert the latest health snapshot for a device.
+
+    Returns one of: 'inserted', 'updated', 'stale' (older observed_at than stored).
+    Idempotent: repeated identical observations converge.
+    """
+    row = conn.execute(
+        "SELECT observed_at FROM device_health WHERE device_id = ?", (device_id,)
+    ).fetchone()
+    if row is not None and row["observed_at"] > observed_at:
+        # Client observation is older than what we already hold: ignore (stale).
+        return "stale"
+    conn.execute(
+        """
+        INSERT INTO device_health
+            (device_id, battery_percent, charging_state, network_type,
+             android_version, sdk_int, observed_at, received_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+            battery_percent = excluded.battery_percent,
+            charging_state = excluded.charging_state,
+            network_type   = excluded.network_type,
+            android_version= excluded.android_version,
+            sdk_int        = excluded.sdk_int,
+            observed_at    = excluded.observed_at,
+            received_at    = excluded.received_at
+        """,
+        (device_id, battery_percent, charging_state, network_type,
+         android_version, sdk_int, observed_at, received_at),
+    )
+    return "inserted" if row is None else "updated"
+
+
+def get_device_health(conn: sqlite3.Connection, device_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM device_health WHERE device_id = ?", (device_id,)
+    ).fetchone()
+
+
+def audit_latest(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+
+
+def audit_count(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0])
+
+
+def audit_page(
+    conn: sqlite3.Connection,
+    limit: int,
+    offset: int,
+    device_id: str | None = None,
+) -> list[sqlite3.Row]:
+    if device_id is None:
+        return conn.execute(
+            "SELECT * FROM audit ORDER BY audit_id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+    return conn.execute(
+        "SELECT * FROM audit WHERE device_id = ? ORDER BY audit_id DESC LIMIT ? OFFSET ?",
+        (device_id, limit, offset),
+    ).fetchall()

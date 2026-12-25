@@ -38,17 +38,28 @@ object SyncEngine {
         }
         return try {
             val pending = fetchPending(base, token)
-            if (pending.isEmpty()) return Result.Success("Synced: no pending commands.")
+            val sb = StringBuilder()
 
-            var ok = 0
-            var fail = 0
-            val sb = StringBuilder("Synced: ${pending.size} command(s)")
-            for (cmd in pending) {
-                val res = CommandRunner.run(context, cmd.command)
-                val success = res is CommandRunner.CommandResult.Success
-                if (success) ok++ else fail++
-                reportResult(base, token, cmd.commandId, if (success) "done" else "failed", res.toString())
-                sb.append("\n- ${cmd.command}: ${if (success) "done" else "failed"}")
+            if (pending.isNotEmpty()) {
+                sb.append("Synced: ${pending.size} command(s)")
+                for (cmd in pending) {
+                    val res = CommandRunner.run(context, cmd.command)
+                    val success = res is CommandRunner.CommandResult.Success
+                    reportResult(base, token, cmd.commandId, if (success) "done" else "failed", res.toString())
+                    sb.append("\n- ${cmd.command}: ${if (success) "done" else "failed"}")
+                }
+            } else {
+                sb.append("Synced: no pending commands.")
+            }
+
+            // Opportunistic periodic health sync (dedup'd internally: skips
+            // unchanged/recent uploads). Runs on every sync tick so the periodic
+            // worker keeps telemetry fresh even with no commands. Non-fatal.
+            try {
+                val healthSummary = com.example.mdm.telemetry.DeviceHealthUploader.uploadOnce(context)
+                sb.append("\n- health: $healthSummary")
+            } catch (e: Exception) {
+                Log.w(TAG, "opportunistic health upload skipped", e)
             }
             Result.Success(sb.toString())
         } catch (e: Exception) {
