@@ -421,3 +421,72 @@ def test_poller_dispatches_callback_query(monkeypatch):
     # Only allowed user (111) callback dispatched; unauthorized (999) not handled but answered.
     assert handled == [(500, "/unlock")]
     assert answered == ["cqY"]  # unauthorized query answered "Not authorized."
+# ---------------------------------------------------------------------------
+# v1.2.3 chore: telegram cleanup — _queue returns bool + confirmation on
+# failure; _resolve_device prefers an ONLINE device for "last/me"/no query.
+# ---------------------------------------------------------------------------
+
+def test_queue_returns_true_on_success_and_false_on_http_error(client, monkeypatch):
+    """_queue returns True on 2xx, False on >=400, and always notifies."""
+    from app import telegram
+    from app.db import get_db
+
+    _register(client, "phone-Q")
+    did = get_db().execute("SELECT device_id FROM devices ORDER BY last_seen DESC LIMIT 1").fetchone()["device_id"]
+
+    sent: list[str] = []
+    admin_calls: list[dict] = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        if "/sendMessage" in url:
+            sent.append(json.get("text", ""))
+            return FakeResp({"ok": True})
+        if "/commands" in url:
+            admin_calls.append({"url": url, "json": json})
+            return FakeResp({"detail": "boom"}, status_code=500)
+        return FakeResp({}, 200)
+
+    monkeypatch.setattr("app.telegram.httpx.post", fake_post)
+
+    ok = telegram._queue(did, "LOCK", 100)
+    assert ok is False
+    assert any("Failed to queue" in t for t in sent)
+    assert any("/commands" in c["url"] for c in admin_calls)
+
+    # Success path returns True and sends the queued confirmation.
+    def fake_post_ok(url, json=None, headers=None, timeout=None):
+        if "/sendMessage" in url:
+            sent.append(json.get("text", ""))
+            return FakeResp({"ok": True})
+        if "/commands" in url:
+            return FakeResp({"command_id": "abc", "status": "queued"}, status_code=202)
+        return FakeResp({}, 200)
+
+    monkeypatch.setattr("app.telegram.httpx.post", fake_post_ok)
+    ok2 = telegram._queue(did, "LOCK", 100)
+    assert ok2 is True
+    assert any("queued for" in t for t in sent)
+
+
+def test_resolve_device_prefers_online_for_last_me_and_none(client):
+    """With no query / 'last' / 'me', prefer a device seen within ONLINE_WINDOW_MIN."""
+    from app.db import get_db
+    from app.telegram import _resolve_device
+
+    _register(client, "old-phone")
+    _register(client, "new-phone")
+
+    db = get_db()
+    db.execute("UPDATE devices SET last_seen = ? WHERE device_name = 'old-phone'",
+               ("2020-01-01T00:00:00+00:00",))
+    db.commit()
+
+    new_id = db.execute("SELECT device_id FROM devices WHERE device_name='new-phone'").fetchone()["device_id"]
+    old_id = db.execute("SELECT device_id FROM devices WHERE device_name='old-phone'").fetchone()["device_id"]
+
+    assert _resolve_device("last") == new_id
+    assert _resolve_device("me") == new_id
+    assert _resolve_device(None) == new_id
+    # Explicit id/name still resolves (no regression for explicit lookups).
+    assert _resolve_device(old_id) == old_id
+    assert _resolve_device("old-phone") == old_id

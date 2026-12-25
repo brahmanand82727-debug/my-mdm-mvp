@@ -167,12 +167,21 @@ def _handle_callback(chat_id: int, message_id: int, query_id: str, data: str) ->
 
 
 def _resolve_device(device_query: str | None) -> str | None:
-    """Resolve a device by id or name substring. Returns device_id or None."""
+    """Resolve a device by id or name substring. Returns device_id or None.
+
+    With no query, prefer the newest ONLINE device (last_seen within 3 min) so a
+    command never silently targets a stale/retired id; fall back to the newest
+    device overall if none are currently online.
+    """
     db = get_db()
-    rows = db.execute("SELECT device_id, device_name FROM devices ORDER BY last_seen DESC").fetchall()
+    rows = db.execute("SELECT device_id, device_name, last_seen FROM devices ORDER BY last_seen DESC").fetchall()
     if not rows:
         return None
     if not device_query or device_query.strip().lower() in ("last", "latest", "me"):
+        # Prefer a currently-online device; else the newest row.
+        for r in rows:
+            if _last_seen_within_minutes(r["last_seen"], ONLINE_WINDOW_MIN):
+                return r["device_id"]
         return rows[0]["device_id"]
     q = device_query.strip().lower()
     for r in rows:
@@ -464,7 +473,9 @@ def _handle_command(chat_id: int, text: str) -> None:
         _send_message(chat_id, f"Error: {exc}")
 
 
-def _queue(device_id: str, command: str, chat_id: int) -> None:
+def _queue(device_id: str, command: str, chat_id: int) -> bool:
+    """Queue a command for a device. Returns True on success; always sends a
+    Telegram confirmation (success or failure) so the user never gets silence."""
     token = _admin_token()
     try:
         r = httpx.post(
@@ -473,9 +484,14 @@ def _queue(device_id: str, command: str, chat_id: int) -> None:
             headers={"Authorization": f"Bearer {token}"},
             timeout=10,
         )
-        r.raise_for_status()
+        if r.status_code >= 400:
+            _send_message(chat_id, f"Failed to queue {command} for {device_id} (HTTP {r.status_code}).")
+            return False
+        _send_message(chat_id, f"{command} queued for {device_id}. The phone should execute within ~1s (WebSocket push); you'll get the result when it posts back.")
+        return True
     except Exception as exc:
         _send_message(chat_id, f"Failed to queue {command} for {device_id}: {exc}")
+        return False
 
 
 def _create_schedule(device_id: str, cron: str, chat_id: int) -> None:
