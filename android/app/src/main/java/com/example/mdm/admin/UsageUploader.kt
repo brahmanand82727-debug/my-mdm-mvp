@@ -82,19 +82,42 @@ object UsageUploader {
         }
     }
 
-    /** Reflection-based so it works regardless of stub/ApiOps overloads. */
-    private fun usageAllowed(context: Context): Boolean = runCatching {
+    /**
+     * Robustly check the GET_USAGE_STATS app-op for this app.
+     *
+     * The previous implementation used methods.firstOrNull{...} + reflective
+     * invoke, which could silently resolve a wrong overload / throw and default
+     * to false even when the op was granted -> REPORT_USAGE failed with
+     * "Usage Access not granted" on a correctly-configured device. We now resolve
+     * the exact (int,int,String) overload explicitly and fall back to the
+     * 2-arg self form, logging the raw mode so failures are diagnosable.
+     */
+    private fun usageAllowed(context: Context): Boolean {
         val ops = context.getSystemService(android.app.AppOpsManager::class.java) ?: return false
         val pkg = context.packageName
         val uid = android.os.Process.myUid()
-        val m = ops.javaClass.methods.firstOrNull {
-            it.name == "checkOpNoThrow" && it.parameterTypes.size == 3 &&
-                it.parameterTypes[0].name == "int" && it.parameterTypes[1].name == "int" &&
-                it.parameterTypes[2].name == "java.lang.String"
-        } ?: return false
-        val mode = m.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, uid, pkg) as Int
-        mode == AppOpsManager.MODE_ALLOWED
-    }.getOrDefault(false)
+        return runCatching {
+            // Preferred: explicit 3-arg check for (op, uid, package).
+            val m3 = ops.javaClass.getMethod(
+                "checkOpNoThrow", Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, String::class.java,
+            )
+            val mode3 = m3.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, uid, pkg) as Int
+            if (mode3 == AppOpsManager.MODE_ALLOWED) {
+                Log.i(TAG, "usageAllowed: ALLOWED (3-arg, uid=$uid)")
+                return true
+            }
+            // Fallback: 2-arg self form (uses calling uid).
+            val m2 = runCatching {
+                ops.javaClass.getMethod(
+                    "checkOpNoThrow", Int::class.javaPrimitiveType, String::class.java,
+                )
+            }.getOrNull()
+            val mode2 = m2?.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, pkg) as? Int
+            Log.i(TAG, "usageAllowed: 3-arg mode=$mode3, 2-arg mode=$mode2 (op=get_usage_stats)")
+            mode2 == AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
+    }
 
     private fun postUsage(context: Context, payload: JSONObject) {
         val token = ApiConfig.deviceToken(context)
