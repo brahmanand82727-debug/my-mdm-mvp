@@ -67,10 +67,12 @@ class PermissionWizard(private val activity: Activity) {
     /** 2. Background location: grantable only via the app's settings screen. */
     class BackgroundLocation(private val act: Activity) : Item {
         override val title: String get() = "Background location (Allow all the time)"
-        override val isMissing: Boolean get() = !hasBackgroundLocation(act)
+        // Uses the CORRECT runtime-permission check (ContextCompat), not AppOps reflection.
+        override val isMissing: Boolean
+            get() = BackgroundLocationProbe.check(act) != com.example.mdm.admin.PermState.GRANTED
 
         override fun present(): Boolean {
-            if (hasBackgroundLocation(act)) return false
+            if (!isMissing) return false
             act.startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:${act.packageName}"))
@@ -82,7 +84,17 @@ class PermissionWizard(private val activity: Activity) {
     /** 3. Usage access (app-op GET_USAGE_STATS). */
     class UsageAccess(private val act: Activity) : Item {
         override val title: String get() = "Usage access (Usage access settings)"
-        override val isMissing: Boolean get() = !UsageUploader.hasUsageAccess(act)
+        // Distinguish "granted but no data" from "granted" so the UI can show
+        // GRANTED_NO_DATA instead of a misleading ❌/✅. Treated as "ok to proceed"
+        // (access is allowed) but surfaced in status().
+        override val isMissing: Boolean
+            get() = when (val s = UsageUploader.usageAccessState(act)) {
+                com.example.mdm.admin.PermState.DENIED,
+                com.example.mdm.admin.PermState.INDETERMINATE -> true
+                // GRANTED / GRANTED_NO_DATA: access exists, so not "missing" a grant.
+                com.example.mdm.admin.PermState.GRANTED,
+                com.example.mdm.admin.PermState.GRANTED_NO_DATA -> false
+            }
 
         override fun present(): Boolean {
             if (!isMissing) return false
@@ -110,52 +122,79 @@ class PermissionWizard(private val activity: Activity) {
         DeviceAdmin(activity),
     )
 
-    /** Live ✅/❌ snapshot for UI. */
+    /** Live snapshot for UI. Permission states (not just ❌/✅) are surfaced. */
     fun status(): String = buildString {
         for (it in items) append(if (it.isMissing) "❌ ${it.title}\n" else "✅ ${it.title}\n")
+        appendLine()
+        appendLine("Usage: ${describeUsage(activity)}")
+        appendLine("Background: ${describeBackground(activity)}")
     }
 
+    /** Distinct usage status incl. GRANTED_NO_DATA / INDETERMINATE. */
+    private fun describeUsage(activity: Activity): String = when (val s = UsageUploader.usageAccessState(activity)) {
+        com.example.mdm.admin.PermState.GRANTED -> "GRANTED"
+        com.example.mdm.admin.PermState.GRANTED_NO_DATA -> "GRANTED_NO_DATA (allowed, no usage for today)"
+        com.example.mdm.admin.PermState.DENIED -> "DENIED"
+        com.example.mdm.admin.PermState.INDETERMINATE -> "INDETERMINATE (could not verify)"
+    }
+
+    /** Distinct background status via the runtime-permission check. */
+    private fun describeBackground(activity: Activity): String =
+        when (BackgroundLocationProbe.check(activity)) {
+            com.example.mdm.admin.PermState.GRANTED -> "GRANTED"
+            com.example.mdm.admin.PermState.DENIED -> "DENIED"
+            com.example.mdm.admin.PermState.INDETERMINATE -> "INDETERMINATE"
+            com.example.mdm.admin.PermState.GRANTED_NO_DATA -> "GRANTED_NO_DATA"
+        }
+
     fun missingCount(): Int = items.count { it.isMissing }
+
+    /**
+     * Re-reads every item's LIVE state (call from onResume after returning from
+     * Settings). Does not open anything; just refreshes the report.
+     */
+    fun refresh() {
+        // Items are lazy-backed; nothing cached, so nothing to invalidate.
+        // Provided as an explicit hook for callers that need to re-render.
+    }
 
     var onStep: ((String) -> Unit)? = null
     var onDone: ((Boolean) -> Unit)? = null
 
     @Volatile private var active = false
 
-    /** Start the guided flow: iterate missing items, present each, re-check. */
+    /**
+     * Start the guided flow. NON-looping by design: presents the FIRST missing
+     * item and returns. It does NOT auto-re-open settings on a timer. The caller
+     * (MainActivity) calls [setupAll] again after the user returns from Settings
+     * (onResume / button tap), so settings are never re-launched without user
+     * interaction and there is no redirect loop.
+     */
     fun setupAll() {
         if (active) return
-        active = true
-        stepLoop()
-    }
-
-    fun cancel() { active = false }
-
-    private fun stepLoop() {
-        if (!active) return
         val missing = items.filter { it.isMissing }
         if (missing.isEmpty()) {
-            active = false
             onStep?.invoke("All permissions active ✅")
             onDone?.invoke(true)
             return
         }
+        active = true
         val item = missing.first()
         onStep?.invoke("Setting up: ${item.title}")
         item.present()
-        // Give the system dialog/settings time, then re-evaluate.
-        mainHandler.postDelayed({ if (active) stepLoop() }, STEP_DELAY_MS)
+        // Do NOT loop here. Wait for the caller to re-invoke after user return.
     }
 
-    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
-
-    companion object {
-        private const val STEP_DELAY_MS = 4000L
-        private const val REQUEST_FOREGROUND = 1001
+    /** Call when the user has returned from a settings/dialog screen. */
+    fun onReturnedFromSettings() {
+        active = false
+        // Let the next setupAll() re-evaluate from scratch (fresh live state).
     }
+
+    fun cancel() { active = false }
 }
 
-// --- File-private helpers so nested classes can call them directly ---
+// --- File-private helpers (kept; the class does not own them) ---
 private fun hasGranted(activity: Activity, permission: String): Boolean =
     ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED
 
@@ -163,19 +202,4 @@ private fun needsNotificationPermission(activity: Activity): Boolean =
     android.os.Build.VERSION.SDK_INT >= 33 &&
         !hasGranted(activity, Manifest.permission.POST_NOTIFICATIONS)
 
-private fun hasBackgroundLocation(activity: Activity): Boolean = runCatching {
-    val ops = activity.getSystemService(android.app.AppOpsManager::class.java) ?: return false
-    val m = ops.javaClass.getMethod(
-        "checkOpNoThrow",
-        Int::class.javaPrimitiveType,
-        Int::class.javaPrimitiveType,
-        String::class.java,
-    )
-    val mode = m.invoke(
-        ops,
-        "android:access_background_location",
-        android.os.Process.myUid(),
-        activity.packageName,
-    ) as Int
-    mode == android.app.AppOpsManager.MODE_ALLOWED
-}.getOrDefault(false)
+const val REQUEST_FOREGROUND = 1001

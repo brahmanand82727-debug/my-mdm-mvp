@@ -189,18 +189,21 @@ class MainActivity : AppCompatActivity() {
         refresh()
     }
 
-    /** One-button guided permission setup (modular PermissionWizard). */
+    /** One-button guided permission setup (modular PermissionWizard).
+     * Presents ONE missing item per tap and returns; re-evaluates live on resume.
+     * Does NOT auto-reopen settings (no loop). */
+    private val setupWizard by lazy { PermissionWizard(this) }
+
     private fun startSetupAll() {
-        val wizard = PermissionWizard(this)
-        setupAllStatus.text = "Opening setup… tap each prompt as it appears."
-        wizard.onStep = { step -> setupAllStatus.text = step }
-        wizard.onDone = { allOk ->
+        setupWizard.onStep = { step -> setupAllStatus.text = step }
+        setupWizard.onDone = { allOk ->
             setupAllStatus.text =
-                if (allOk) "✅ All permissions active\n" + wizard.status()
-                else "Still needing attention:\n" + wizard.status()
+                if (allOk) "✅ All permissions active\n" + setupWizard.status()
+                else "Still needing attention:\n" + setupWizard.status()
             refresh()
         }
-        wizard.setupAll()
+        setupWizard.onReturnedFromSettings()
+        setupWizard.setupAll()
     }
 
     /** Live ✅/❌ snapshot, refreshed on every resume. */
@@ -258,19 +261,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hasBackgroundLocation(): Boolean =
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            runCatching {
-                val appOps = getSystemService(android.app.AppOpsManager::class.java) ?: return false
-                val m = appOps.javaClass.methods.firstOrNull {
-                    it.name == "checkOpNoThrow" && it.parameterTypes.size == 3 &&
-                        it.parameterTypes[0].name == "int" && it.parameterTypes[1].name == "int" &&
-                        it.parameterTypes[2].name == "java.lang.String"
-                } ?: return false
-                val mode = m.invoke(appOps, "android:access_background_location",
-                    android.os.Process.myUid(), packageName) as Int
-                mode == android.app.AppOpsManager.MODE_ALLOWED
-            }.getOrDefault(false)
-        } else true
+        com.example.mdm.admin.BackgroundLocationProbe.check(this) == com.example.mdm.admin.PermState.GRANTED
 
     /** Opens the system settings that grant the permissions we need. */
     private fun grantPermissions() {
@@ -281,10 +272,14 @@ class MainActivity : AppCompatActivity() {
                 android.net.Uri.parse("package:$packageName"),
             )
         }
-        // Usage access is a special permission list; its own settings entry:
-        intents += android.content.Intent(
-            android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS
-        )
+        // Only open Usage Access settings if access is NOT already granted (v1.2.3:
+        // do not redirect when it is granted — was a false positive / loop source).
+        val usageState = com.example.mdm.admin.UsageUploader.usageAccessState(this)
+        if (usageState == com.example.mdm.admin.PermState.DENIED ||
+            usageState == com.example.mdm.admin.PermState.INDETERMINATE
+        ) {
+            intents += android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+        }
         if (intents.isNotEmpty()) {
             runCatching { startActivity(intents.first()) }
         }
@@ -293,7 +288,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateLocationUsageStatus() {
         val loc = if (hasLocationPermission()) "granted" else "MISSING"
         val bg = if (hasBackgroundLocation()) "on" else "off"
-        val usage = if (com.example.mdm.admin.UsageUploader.hasUsageAccess(this)) "granted" else "MISSING"
+        val usage = if (com.example.mdm.admin.UsageUploader.usageAccessState(this) == com.example.mdm.admin.PermState.GRANTED) "granted" else "MISSING"
         locationUsageStatus.text = buildString {
             append("Location: ")
             append(loc)
