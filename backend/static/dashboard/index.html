@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MDM Parent Dashboard</title>
+  <link rel="stylesheet" href="/static/dashboard/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>MDM Parent Dashboard</h1>
+    <div id="auth-section" class="auth-section">
+      <form id="login-form" autocomplete="on">
+        <label for="password">Admin password</label>
+        <input id="password" type="password" autocomplete="current-password" required />
+        <button type="submit">Log in</button>
+      </form>
+      <p id="login-msg" class="msg" role="status"></p>
+      <button id="logout-btn" type="button" class="hidden">Log out</button>
+    </div>
+  </header>
+
+  <main id="app" class="hidden">
+    <section id="overview" class="card">
+      <h2>Overview</h2>
+      <div id="overview-data" class="grid"></div>
+    </section>
+
+    <section id="devices" class="card">
+      <h2>Devices</h2>
+      <div id="devices-data"></div>
+    </section>
+
+    <section id="audit" class="card">
+      <h2>Audit log (newest first)</h2>
+      <div id="audit-data"></div>
+    </section>
+
+    <section id="health" class="card">
+      <h2>System health</h2>
+      <div id="health-data" class="grid"></div>
+    </section>
+  </main>
+
+  <script src="/static/dashboard/app.js"></script>
+</body>
+</html>

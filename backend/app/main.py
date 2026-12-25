@@ -27,6 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from .telegram import router as telegram_router, start_polling, stop_polling
+from .dashboard import router as dashboard_router, install_dashboard
 from pydantic import BaseModel, Field
 
 from .db import init_db, get_db, upsert_device_health, get_device_health, audit_page, audit_count
@@ -142,6 +143,8 @@ app.add_middleware(
 init_db()
 
 app.include_router(telegram_router)
+install_dashboard(app)
+app.include_router(dashboard_router)
 
 
 # --------------------------------------------------------------------------- #
