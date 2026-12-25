@@ -39,6 +39,7 @@ from .scheduler import CronError, next_run
 from .telegram import router as telegram_router
 from .alerts import (alerts_enabled, evaluate_low_battery, run_offline_sweep,
                     SWEEP_INTERVAL_SEC)
+from .backups import create_backup, list_backups, BackupDirMissingError
 
 ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"}
 
@@ -614,6 +615,34 @@ def admin_reports_summary(format: str = Query("json", pattern="^(json|csv)$"),
             "commands_by_status": commands_by_status,
             "devices": devices,
         }
+    finally:
+        db.close()
+
+
+@app.post("/admin/backups", status_code=201)
+async def admin_create_backup(_admin: dict = Depends(admin_dep)):
+    """Create + verify a consistent SQLite backup (thread-offloaded; never blocks loop)."""
+    actor = _admin.get("sub", "admin")
+    try:
+        return await asyncio.to_thread(create_backup, actor)
+    except BackupDirMissingError:
+        # Fail closed: no arbitrary/writable location configured -> refuse, no 500.
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Backup storage not configured (MDM_BACKUP_DIR)",
+        )
+
+
+@app.get("/admin/backups")
+def admin_list_backups(
+    limit: int = Query(default=20, ge=1, le=100),
+    _admin: dict = Depends(admin_dep),
+):
+    """Recent backup history (newest-first, bounded). Metadata only — no paths."""
+    db = get_db()
+    try:
+        rows = list_backups(db, limit)
+        return {"backups": rows, "count": len(rows)}
     finally:
         db.close()
 

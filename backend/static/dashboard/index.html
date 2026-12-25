@@ -40,6 +40,14 @@
       <h2>System health</h2>
       <div id="health-data" class="grid"></div>
     </section>
+
+    <section id="backups" class="card">
+      <h2>Backups</h2>
+      <p class="hint">On-demand verified SQLite backups. Create one, then refresh to see it in the list.</p>
+      <button id="backup-create-btn" type="button" class="btn">Create verified backup</button>
+      <p id="backup-msg" class="msg" role="status"></p>
+      <div id="backups-data"></div>
+    </section>
   <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
   </main>
 
