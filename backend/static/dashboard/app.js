@@ -146,6 +146,54 @@ function renderHealth(data) {
   });
 }
 
+// --- backups (Phase 4 PR B): list + create verified backup (no HTML sinks) ---
+function renderBackups(data) {
+  const wrap = document.getElementById("backups-data");
+  wrap.textContent = "";
+  const items = (data && data.backups) || [];
+  if (items.length === 0) { wrap.appendChild(el("p", "", "No backups yet.")); return; }
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  ["Created", "File", "Size", "Verified", "Status"].forEach((t) => hr.appendChild(el("th", "", t)));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const b of items) {
+    const tr = document.createElement("tr");
+    tr.appendChild(el("td", "", b.created_at || ""));
+    tr.appendChild(el("td", "", b.filename || ""));
+    tr.appendChild(el("td", "", b.size_bytes !== undefined ? b.size_bytes : "-"));
+    tr.appendChild(el("td", "", b.verified ? "yes" : "no"));
+    tr.appendChild(el("td", "", b.status || ""));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+let backupBusy = false;
+async function createBackup() {
+  if (backupBusy) return;
+  backupBusy = true;
+  const btn = document.getElementById("backup-create-btn");
+  btn.disabled = true;
+  const msg = document.getElementById("backup-msg");
+  msg.textContent = "Creating backup...";
+  try {
+    await apiPost("/admin/backups");
+    msg.textContent = "Backup created and verified.";
+    await refreshViews();
+  } catch (e) {
+    msg.textContent = "Backup failed: " + e.message;
+  } finally {
+    backupBusy = false;
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("backup-create-btn").addEventListener("click", createBackup);
+
 // --- confirmation modal (DOM-built, no inline JS) ---
 let modalAction = null;
 let modalCancelRestore = null;
@@ -354,16 +402,18 @@ async function renderDevices(devices) {
 
 async function refreshViews() {
   try {
-    const [overview, devices, audit, health] = await Promise.all([
+    const [overview, devices, audit, health, backups] = await Promise.all([
       apiGet("/admin/overview"),
       apiGet("/admin/devices"),
       apiGet("/admin/audit?limit=50&offset=0"),
       apiGet("/admin/system-health"),
+      apiGet("/admin/backups?limit=20"),
     ]);
     renderOverview(overview);
     await renderDevices(devices);
     renderAudit(audit);
     renderHealth(health);
+    renderBackups(backups);
   } catch (e) {
     if (e && e.message === "unauthorized") return;
     showStatus("Refresh failed: " + e.message, "err");

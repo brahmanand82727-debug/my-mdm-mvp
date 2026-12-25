@@ -102,6 +102,20 @@ CREATE TABLE IF NOT EXISTS device_alerts (
     cooldown_until  TEXT NOT NULL,
     PRIMARY KEY (device_id, alert_type)
 );
+
+-- Durable on-demand verified-backup history (Phase 4 PR B).
+-- Stores ONLY operational metadata — never absolute server paths or secrets.
+-- status: 'verified' | 'failed'. verified: 0/1.
+CREATE TABLE IF NOT EXISTS backup_history (
+    backup_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename       TEXT NOT NULL,
+    size_bytes     INTEGER NOT NULL,
+    verified       INTEGER NOT NULL CHECK (verified IN (0,1)),
+    status         TEXT NOT NULL CHECK (status IN ('verified','failed')),
+    error_message  TEXT,
+    actor          TEXT NOT NULL,
+    created_at     TEXT NOT NULL
+);
 """
 
 
