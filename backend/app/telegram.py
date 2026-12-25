@@ -361,15 +361,35 @@ def _handle_callback(chat_id: int, message_id: int, query_id: str, data: str) ->
     _answer_callback(query_id, "Queued")
 
 
+def _operational_devices(include_pending: bool = False) -> list[dict]:
+    """All devices eligible for commands: never revoked; pending only when
+    enrollment approval is NOT required (otherwise pending are unresolved)."""
+    db = get_db()
+    rows = [dict(r) for r in db.execute(
+        "SELECT device_id, device_name, status, last_seen FROM devices ORDER BY last_seen DESC"
+    )]
+    approval_required = os.environ.get("MDM_REQUIRE_ENROLLMENT_APPROVAL", "false").strip().lower() in (
+        "1", "true", "yes",
+    )
+    out = []
+    for r in rows:
+        if r["status"] == "revoked":
+            continue
+        if r["status"] == "pending" and approval_required:
+            continue
+        out.append(r)
+    return out
+
+
 def _resolve_device(device_query: str | None) -> str | None:
     """Resolve a device by id or name substring. Returns device_id or None.
 
-    With no query, prefer the newest ONLINE device (last_seen within 3 min) so a
-    command never silently targets a stale/retired id; fall back to the newest
-    device overall if none are currently online.
+    With no query, prefer the newest ONLINE operational device (last_seen within
+    3 min) so a command never silently targets a stale/retired id; fall back to
+    the newest operational device if none are currently online. Revoked devices
+    (and pending when approval is required) are never resolved.
     """
-    db = get_db()
-    rows = db.execute("SELECT device_id, device_name, last_seen FROM devices ORDER BY last_seen DESC").fetchall()
+    rows = _operational_devices()
     if not rows:
         return None
     if not device_query or device_query.strip().lower() in ("last", "latest", "me"):
@@ -389,10 +409,7 @@ def _resolve_device(device_query: str | None) -> str | None:
 
 
 def _all_devices() -> list[dict]:
-    db = get_db()
-    return [dict(r) for r in db.execute(
-        "SELECT device_id, device_name, status, last_seen FROM devices ORDER BY last_seen DESC"
-    )]
+    return _operational_devices()
 
 
 ONLINE_WINDOW_MIN = 3

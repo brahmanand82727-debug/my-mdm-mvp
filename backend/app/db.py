@@ -15,7 +15,11 @@ CREATE TABLE IF NOT EXISTS devices (
     model           TEXT,
     first_seen      TEXT NOT NULL,
     last_seen       TEXT NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'registered'
+    status          TEXT NOT NULL DEFAULT 'registered',
+    approved_at     TEXT,
+    revoked_at      TEXT,
+    token_version   INTEGER NOT NULL DEFAULT 0,
+    parent_id       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS commands (
@@ -63,7 +67,7 @@ CREATE TABLE IF NOT EXISTS device_data (
 
 CREATE TABLE IF NOT EXISTS audit (
     audit_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    command_id TEXT NOT NULL,
+    command_id TEXT,
     device_id  TEXT NOT NULL,
     action     TEXT NOT NULL,
     actor      TEXT NOT NULL,
@@ -123,6 +127,41 @@ def _rebuild_schedules(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE schedules_old")
 
 
+def _rebuild_audit(conn: sqlite3.Connection) -> None:
+    """Make audit.command_id nullable while preserving all existing rows."""
+    conn.execute("ALTER TABLE audit RENAME TO audit_old")
+    conn.execute(
+        "CREATE TABLE audit ("
+        " audit_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " command_id TEXT,"
+        " device_id TEXT NOT NULL,"
+        " action TEXT NOT NULL,"
+        " actor TEXT NOT NULL,"
+        " created_at TEXT NOT NULL)"
+    )
+    conn.execute("INSERT INTO audit (audit_id, command_id, device_id, action, actor, created_at) "
+                 "SELECT audit_id, command_id, device_id, action, actor, created_at FROM audit_old")
+    conn.execute("DROP TABLE audit_old")
+
+
+def _migrate_devices_columns(conn: sqlite3.Connection) -> None:
+    """Idempotent additive migration for device lifecycle columns.
+
+    Adds revoked_at, approved_at, token_version (default 0), parent_id (nullable)
+    if absent. Existing rows remain operational (revoked_at NULL, token_version 0).
+    Never drops or rewrites rows.
+    """
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+    if "revoked_at" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN revoked_at TEXT")
+    if "approved_at" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN approved_at TEXT")
+    if "token_version" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
+    if "parent_id" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN parent_id TEXT")
+
+
 def init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -133,6 +172,11 @@ def init_db() -> None:
             _rebuild_commands(conn)
         if "REPORT_HEALTH" not in _table_sql(conn, "schedules"):
             _rebuild_schedules(conn)
+        # Make audit.command_id nullable on legacy schemas without losing rows.
+        if _table_sql(conn, "audit") and "command_id TEXT NOT NULL" in _table_sql(conn, "audit"):
+            _rebuild_audit(conn)
+        # Additive device lifecycle columns (idempotent).
+        _migrate_devices_columns(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_device ON schedules(device_id, enabled)")
         conn.commit()
@@ -155,6 +199,20 @@ def get_db() -> sqlite3.Connection:
 # ---------------------------------------------------------------------------
 # Device health (latest-state per device) + audit read helpers (Phase 2A)
 # ---------------------------------------------------------------------------
+
+def get_device_auth_state(conn: sqlite3.Connection, device_id: str) -> dict | None:
+    """Return device auth-relevant columns or None if not present.
+
+    Callers must treat: revoked_at IS NOT NULL OR status=='revoked' as revoked;
+    status=='pending' as pending (only blocking when approval required);
+    token_version compared against the JWT 'ver' claim.
+    """
+    row = conn.execute(
+        "SELECT device_id, status, revoked_at, approved_at, token_version FROM devices WHERE device_id = ?",
+        (device_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
 
 def upsert_device_health(
     conn: sqlite3.Connection,

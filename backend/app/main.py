@@ -21,7 +21,8 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status, WebSocket, WebSocketDisconnect, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status, WebSocket, WebSocketDisconnect, Query
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
@@ -34,6 +35,83 @@ from .scheduler import CronError, next_run
 from .telegram import router as telegram_router
 
 ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"}
+
+# ---------------------------------------------------------------------------
+# Device authorization (Phase 2B PR #3): revocation / approval / token_version
+# ---------------------------------------------------------------------------
+def _require_enrollment_approval() -> bool:
+    return os.environ.get("MDM_REQUIRE_ENROLLMENT_APPROVAL", "false").strip().lower() in (
+        "1", "true", "yes",
+    )
+
+
+def _enrollment_key() -> str | None:
+    return os.environ.get("MDM_ENROLLMENT_KEY") or None
+
+
+def _register_rate_limit_per_ip() -> int:
+    try:
+        return max(1, int(os.environ.get("MDM_REGISTER_RATE_LIMIT", "300")))
+    except ValueError:
+        return 10
+
+
+# Lightweight single-process, per-IP throttle for /auth/register (best-effort,
+# documented: not distributed/multi-worker safe).
+_register_hits: dict[str, list[float]] = {}
+
+
+def _register_rate_limited(ip: str) -> bool:
+    global _register_hits
+    now = time.time()
+    window = 60.0
+    hits = [t for t in _register_hits.get(ip, []) if now - t < window]
+    if len(hits) >= _register_rate_limit_per_ip():
+        _register_hits[ip] = hits
+        return True
+    hits.append(now)
+    _register_hits[ip] = hits
+    # Opportunistic cleanup to avoid unbounded growth (single-process).
+    if len(_register_hits) > 1024:
+        cutoff = now - window
+        _register_hits = {k: [t for t in v if now - t < window] for k, v in _register_hits.items()}
+        _register_hits = {k: v for k, v in _register_hits.items() if v}
+    return False
+
+
+def _device_auth_error(device_id: str, ver: int | None) -> HTTPException | None:
+    """Return 403 if the device is revoked/pending-or-unapproved/stale-version.
+
+    Operational status = status in ('registered','approved'). Pending blocks only
+    when MDM_REQUIRE_ENROLLMENT_APPROVAL=true. Legacy tokens without 'ver' are
+    allowed only when devices.token_version == 0.
+    """
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT status, revoked_at, token_version FROM devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return HTTPException(status.HTTP_401_UNAUTHORIZED, "device not found")
+    if row["revoked_at"] is not None or row["status"] == "revoked":
+        return HTTPException(status.HTTP_403_FORBIDDEN, "device revoked")
+    if _require_enrollment_approval() and row["status"] == "pending":
+        return HTTPException(status.HTTP_403_FORBIDDEN, "enrollment pending approval")
+    db_version = int(row["token_version"])
+    if ver is None:
+        # Legacy token: allowed only if the device has never been version-bumped.
+        if db_version != 0:
+            return HTTPException(status.HTTP_403_FORBIDDEN, "device token outdated; re-enroll")
+    elif int(ver) != db_version:
+        return HTTPException(status.HTTP_403_FORBIDDEN, "device token outdated; re-enroll")
+    return None
+
+
+def _device_sub_and_ver(payload: dict) -> tuple[str, int | None]:
+    return payload.get("sub"), payload.get("ver")
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
@@ -81,6 +159,7 @@ class RegisterResponse(BaseModel):
     token: str
     token_type: str = "bearer"
     expires_in: int
+    status: str = "registered"
 
 
 class CommandRequest(BaseModel):
@@ -151,20 +230,47 @@ def health():
     return {"status": "ok", "ts": datetime.now(timezone.utc).isoformat()}
 
 
-@app.post("/auth/register", response_model=RegisterResponse)
-def register(req: RegisterRequest):
+@app.post("/auth/register")
+async def register(
+    req: RegisterRequest,
+    request: Request,
+    x_enrollment_key: Annotated[str | None, Header(alias="X-Enrollment-Key")] = None,
+):
+    # Abuse guard 1: optional shared enrollment key (off by default).
+    expected_key = _enrollment_key()
+    if expected_key is not None:
+        if not x_enrollment_key or not secrets.compare_digest(x_enrollment_key, expected_key):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid enrollment key")
+
+    # Abuse guard 2: per-IP rate limit (best-effort, single-process).
+    client_ip = request.client.host if request.client else "unknown"
+    if _register_rate_limited(client_ip):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limited")
+
     db = get_db()
     device_id = secrets.token_hex(8)
     now = datetime.now(timezone.utc).isoformat()
+    require_approval = _require_enrollment_approval()
+    enroll_status = "pending" if require_approval else "registered"
     db.execute(
         "INSERT INTO devices (device_id, device_name, android_version, model, first_seen, last_seen, status)"
-        " VALUES (?, ?, ?, ?, ?, ?, 'registered')",
-        (device_id, req.device_name, req.android_version, req.model, now, now),
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (device_id, req.device_name, req.android_version, req.model, now, now, enroll_status),
     )
     db.commit()
 
-    token = create_access_token(subject=device_id, scope="device", ttl_minutes=60 * 24 * 365)
-    return RegisterResponse(device_id=device_id, token=token, expires_in=60 * 24 * 365 * 60)
+    if require_approval:
+        # Do NOT issue an operational token when approval is required.
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content={
+            "device_id": device_id, "status": "pending",
+            "detail": "enrollment pending approval",
+        })
+
+    # Backward-compatible 200 contract + include ver=0 in the device token.
+    token = create_access_token(subject=device_id, scope="device",
+                               ttl_minutes=60 * 24 * 365, token_version=0)
+    return RegisterResponse(device_id=device_id, token=token, expires_in=60 * 24 * 365 * 60,
+                           status="registered")
 
 
 @app.post("/admin/devices/{device_id}/commands", response_model=CommandResponse, status_code=202)
@@ -212,8 +318,9 @@ def list_devices(_admin: dict = Depends(admin_dep)):
 # --------------------------------------------------------------------------- #
 # Device-scoped endpoints (device JWT from /auth/register)
 # --------------------------------------------------------------------------- #
-def device_dep(authorization: Annotated[str, Header()] = "") -> dict:
-    """Dependency requiring a device-scoped JWT."""
+async def device_dep(authorization: Annotated[str, Header()] = "") -> dict:
+    """Dependency requiring a device-scoped JWT that passes revocation/approval
+    and token_version checks against SQLite on every request."""
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bearer token required")
@@ -223,6 +330,10 @@ def device_dep(authorization: Annotated[str, Header()] = "") -> dict:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid token")
     if payload.get("scope") != "device":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "device scope required")
+    device_id, ver = _device_sub_and_ver(payload)
+    err = _device_auth_error(device_id, ver)
+    if err is not None:
+        raise err
     return payload
 
 
@@ -259,6 +370,67 @@ def _health_out(row, received_at: str) -> DeviceHealthOut:
         freshness_seconds=max(0, freshness),
         stale=freshness > ONLINE_WINDOW_SEC,
     )
+
+
+@app.post("/admin/devices/{device_id}/revoke", status_code=200)
+async def revoke_device(device_id: str, _admin: dict = Depends(admin_dep)):
+    """Revoke a device: set revoked, bump token_version (invalidating all its
+    tokens), write audit, and immediately close any active /ws/device sockets."""
+    db = get_db()
+    try:
+        row = db.execute("SELECT device_id, token_version FROM devices WHERE device_id = ?",
+                         (device_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        new_version = int(row["token_version"]) + 1
+        now = datetime.now(timezone.utc).isoformat()
+        db.execute(
+            "UPDATE devices SET status='revoked', revoked_at=?, token_version=? WHERE device_id=?",
+            (now, new_version, device_id),
+        )
+        db.execute(
+            "INSERT INTO audit (command_id, device_id, action, actor, created_at) VALUES (NULL, ?, 'revoke', ?, ?)",
+            (device_id, _admin["sub"], now),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # Immediately close active WS sockets for this device (code 4403).
+    sockets = list(ACTIVE_WS.get(device_id, set()))
+    for ws in sockets:
+        try:
+            await ws.close(code=4403)
+        except Exception:  # noqa: BLE001
+            pass
+    ACTIVE_WS.pop(device_id, None)
+    return {"device_id": device_id, "status": "revoked", "token_version": new_version}
+
+
+@app.post("/admin/devices/{device_id}/approve", status_code=200)
+async def approve_device(device_id: str, _admin: dict = Depends(admin_dep)):
+    """Approve/enable a device: clear revoked, set approved, bump token_version
+    (so pre-revocation tokens stay permanently invalid), write audit."""
+    db = get_db()
+    try:
+        row = db.execute("SELECT device_id, token_version FROM devices WHERE device_id = ?",
+                         (device_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+        new_version = int(row["token_version"]) + 1
+        now = datetime.now(timezone.utc).isoformat()
+        db.execute(
+            "UPDATE devices SET status='approved', revoked_at=NULL, approved_at=?, token_version=? WHERE device_id=?",
+            (now, new_version, device_id),
+        )
+        db.execute(
+            "INSERT INTO audit (command_id, device_id, action, actor, created_at) VALUES (NULL, ?, 'approve', ?, ?)",
+            (device_id, _admin["sub"], now),
+        )
+        db.commit()
+    finally:
+        db.close()
+    return {"device_id": device_id, "status": "approved", "token_version": new_version}
 
 
 @app.post("/device/health", response_model=DeviceHealthOut, status_code=200)
@@ -498,6 +670,12 @@ async def ws_device(ws: WebSocket, token: str | None = Query(default=None)):
             await ws.close(code=4403)
             return
         device_id = payload["sub"]
+
+        # Revocation/approval/token_version enforcement on WS connect (per request).
+        err = _device_auth_error(device_id, payload.get("ver"))
+        if err is not None:
+            await ws.close(code=4403)
+            return
 
         # Register connection + touch last_seen.
         async with WS_LOCK:
