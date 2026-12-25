@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.example.mdm.admin.CommandRunner
 import com.example.mdm.admin.MdmAdminController
+import com.example.mdm.admin.PermissionWizard
 import com.example.mdm.schedule.ScheduledLock
 import com.example.mdm.sync.ApiConfig
 import com.example.mdm.sync.MdmSyncWorker
@@ -33,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var onboardingStatus: TextView
     private lateinit var locationUsageStatus: TextView
     private lateinit var permissionsHint: TextView
+    private lateinit var setupAllStatus: TextView
     private lateinit var etBaseUrl: android.widget.EditText
     private lateinit var spinnerDay: Spinner
     private lateinit var spinnerTime: Spinner
@@ -67,6 +69,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnLock).setOnClickListener { runCommand("LOCK") }
         findViewById<Button>(R.id.btnRefresh).setOnClickListener { refresh() }
         findViewById<Button>(R.id.btnUpdate).setOnClickListener { checkUpdate() }
+        setupAllStatus = findViewById(R.id.setupAllStatus)
+        findViewById<Button>(R.id.btnSetupAll).setOnClickListener { startSetupAll() }
 
         setupScheduleUi()
         updateScheduleStatus()
@@ -97,6 +101,12 @@ class MainActivity : AppCompatActivity() {
 
         refresh()
     }
+
+    override fun onResume() {
+        super.onResume()
+        renderSetupStatus()
+    }
+
 
     private fun setupScheduleUi() {
         spinnerDay = findViewById(R.id.spinnerDay)
@@ -177,6 +187,29 @@ class MainActivity : AppCompatActivity() {
             onFailure = { toast("Device Owner failed (expected if not fresh): ${it.message}") },
         )
         refresh()
+    }
+
+    /** One-button guided permission setup (modular PermissionWizard). */
+    private fun startSetupAll() {
+        val wizard = PermissionWizard(this)
+        setupAllStatus.text = "Opening setup… tap each prompt as it appears."
+        wizard.onStep = { step -> setupAllStatus.text = step }
+        wizard.onDone = { allOk ->
+            setupAllStatus.text =
+                if (allOk) "✅ All permissions active\n" + wizard.status()
+                else "Still needing attention:\n" + wizard.status()
+            refresh()
+        }
+        wizard.setupAll()
+    }
+
+    /** Live ✅/❌ snapshot, refreshed on every resume. */
+    private fun renderSetupStatus() {
+        val wizard = PermissionWizard(this)
+        setupAllStatus.text =
+            if (wizard.missingCount() == 0) "✅ All permissions active\n" + wizard.status()
+            else "⚠ ${wizard.missingCount()} missing\n" + wizard.status()
+        updateLocationUsageStatus()
     }
 
     private fun runCommand(action: String) {
