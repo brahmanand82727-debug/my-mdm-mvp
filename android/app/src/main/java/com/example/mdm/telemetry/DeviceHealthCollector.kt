@@ -23,7 +23,7 @@ object DeviceHealthCollector {
 
     data class CaptureResult(
         val health: DeviceHealth?,
-        val error: String? = null,
+        val error: String? = null
     )
 
     /**
@@ -41,7 +41,7 @@ object DeviceHealthCollector {
             chargingState = battery.second,
             networkType = network,
             androidVersion = version.first,
-            sdkInt = version.second,
+            sdkInt = version.second
         )
         return CaptureResult(health)
     }
@@ -65,7 +65,7 @@ object DeviceHealthCollector {
                 @Suppress("DEPRECATION")
                 context.registerReceiver(
                     null,
-                    android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED),
+                    android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
                 )?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
             }.getOrNull() ?: -1
         }
@@ -87,11 +87,18 @@ object DeviceHealthCollector {
             val network = cm.activeNetwork
             if (network == null) return@runCatching NetworkType.OFFLINE
             val caps = cm.getNetworkCapabilities(network) ?: return@runCatching NetworkType.OFFLINE
-            if (!caps.hasCapability(NetworkCapabilities.CAPABILITY_INTERNET)) {
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                 return@runCatching NetworkType.OFFLINE
             }
-            // Report the primary transport; CONNECTED/VALID handled by capability check.
-            val transport = caps.primaryTransportType
+            // Coarse transport via hasTransport (API 23+, all supported levels).
+            val transport: Int = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1        // WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 0    // CELLULAR
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 9    // ETHERNET -> OTHER
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> 11        // VPN -> OTHER
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> 4   // BLUETOOTH -> OTHER
+                else -> 9                                                          // default OTHER
+            }
             DeviceHealth.fromTransport(transport)
         }.getOrElse {
             Log.w(TAG, "network collection failed", it)
