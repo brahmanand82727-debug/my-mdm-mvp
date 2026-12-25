@@ -142,7 +142,7 @@ function renderHealth(data) {
     telegram_configured_mode: telegram.configured_mode,
     telegram_runtime_state: telegram.runtime_state,
     telegram_remote_webhook_status: telegram.remote_webhook_status,
-    telegram_stuck_processing: telegram.stuck_processing,
+    telegram_stuck_processing: telegram.stuck_processing_count ?? 0,
   });
 }
 

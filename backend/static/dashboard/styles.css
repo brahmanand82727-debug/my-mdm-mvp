@@ -60,10 +60,10 @@ main { padding: 1rem; display: grid; gap: 1rem; max-width: 1100px; margin: 0 aut
 }
 .card h2 { margin-top: 0; font-size: 1rem; }
 
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.5rem; }
-.kv { display: flex; justify-content: space-between; gap: 1rem; padding: 0.3rem 0; border-bottom: 1px solid #334155; }
-.kv .k { color: var(--muted); }
-.kv .v { font-weight: 600; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.5rem; min-width: 0; }
+.kv { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.25rem 1rem; padding: 0.3rem 0; border-bottom: 1px solid #334155; min-width: 0; }
+.kv .k { color: var(--muted); min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.kv .v { font-weight: 600; min-width: 0; overflow-wrap: anywhere; text-align: right; }
 
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid #334155; }
