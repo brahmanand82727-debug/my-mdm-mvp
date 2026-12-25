@@ -6,6 +6,7 @@ import com.example.mdm.sync.ApiConfig
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * Collects the current device health and POSTs it to POST /device/health with
@@ -53,8 +54,8 @@ object DeviceHealthUploader {
 
         val body = JSONObject()
             .put("battery_percent", health.batteryPercent)
-            .put("charging_state", health.chargingState.name.lowercase())
-            .put("network_type", health.networkType.name.lowercase())
+            .put("charging_state", health.chargingState.name.toLowerCase(Locale.ROOT))
+            .put("network_type", health.networkType.name.toLowerCase(Locale.ROOT))
             .put("android_version", health.androidVersion)
             .put("sdk_int", health.sdkInt)
             .put("observed_at", observed)
