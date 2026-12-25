@@ -97,25 +97,27 @@ object UsageUploader {
         val pkg = context.packageName
         val uid = android.os.Process.myUid()
         return runCatching {
-            // Preferred: explicit 3-arg check for (op, uid, package).
-            val m3 = ops.javaClass.getMethod(
-                "checkOpNoThrow", Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, String::class.java,
+            // Canonical self-check: 2-arg (op, package) uses the calling uid.
+            val m2 = ops.javaClass.getMethod(
+                "checkOpNoThrow",
+                Int::class.javaPrimitiveType,
+                String::class.java,
             )
-            val mode3 = m3.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, uid, pkg) as Int
-            if (mode3 == AppOpsManager.MODE_ALLOWED) {
-                Log.i(TAG, "usageAllowed: ALLOWED (3-arg, uid=$uid)")
-                return true
-            }
-            // Fallback: 2-arg self form (uses calling uid).
-            val m2 = runCatching {
+            val mode2 = m2.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, pkg) as Int
+            Log.i(TAG, "usageAllowed: 2-arg mode=$mode2 (op=get_usage_stats, pkg=$pkg)")
+            if (mode2 == AppOpsManager.MODE_ALLOWED) return true
+
+            // Fallback: 3-arg (op, uid, package) for pre-29/odd builds.
+            val mode3 = runCatching {
                 ops.javaClass.getMethod(
-                    "checkOpNoThrow", Int::class.javaPrimitiveType, String::class.java,
-                )
-            }.getOrNull()
-            val mode2 = m2?.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, pkg) as? Int
-            Log.i(TAG, "usageAllowed: 3-arg mode=$mode3, 2-arg mode=$mode2 (op=get_usage_stats)")
-            mode2 == AppOpsManager.MODE_ALLOWED
+                    "checkOpNoThrow",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                ).invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, uid, pkg) as Int
+            }.getOrElse { -1 }
+            Log.i(TAG, "usageAllowed: 3-arg mode=$mode3 (uid=$uid)")
+            mode3 == AppOpsManager.MODE_ALLOWED
         }.getOrDefault(false)
     }
 
