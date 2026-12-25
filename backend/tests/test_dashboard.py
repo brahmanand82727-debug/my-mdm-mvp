@@ -134,3 +134,86 @@ def test_06_xss_safety_and_static_no_html_sinks(client, monkeypatch):
     lowered = js.lower()
     for sink in ("innerhtml", "outerhtml", "document.write"):
         assert sink not in lowered, f"found sink: {sink}"
+
+
+# ---------------------------------------------------------------------------
+# PR B: quick controls (static audit + end-to-end API flow)
+# ---------------------------------------------------------------------------
+
+def test_07_static_audit_index_and_js_no_sinks_or_inline_handlers():
+    js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text().lower()
+    html = (ROOT / "backend" / "static" / "dashboard" / "index.html").read_text().lower()
+    for sink in ("innerhtml", "outerhtml", "document.write"):
+        assert sink not in js, f"app.js sink: {sink}"
+        assert sink not in html, f"index.html sink: {sink}"
+    # no inline event handler attributes (CSP script-src 'self' blocks them)
+    assert "onclick=" not in js and "onclick=" not in html
+    assert "onerror=" not in html
+
+
+def test_08_e2e_quick_controls_flow(client, monkeypatch):
+    monkeypatch.setenv("MDM_ADMIN_PASSWORD", "pw")
+    login = _login(client, "pw")
+    assert login.status_code == 200
+    h = {"Authorization": f"Bearer {login.json()['token']}"}
+
+    dev = client.post("/auth/register", json={"device_name": "ctrl-phone"}).json()
+    did = dev["device_id"]
+
+    # LOCK -> 202
+    r = client.post(f"/admin/devices/{did}/commands", json={"command": "LOCK"}, headers=h)
+    assert r.status_code == 202, r.text
+    # UNLOCK -> 202
+    r = client.post(f"/admin/devices/{did}/commands", json={"command": "UNLOCK"}, headers=h)
+    assert r.status_code == 202, r.text
+
+    # Revoke -> 200, status becomes revoked, audit entry appears
+    r = client.post(f"/admin/devices/{did}/revoke", headers=h)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body.get("status") == "revoked" or body.get("device_id") == did
+
+    devices = client.get("/admin/devices", headers=h).json()
+    row = next(d for d in devices if d["device_id"] == did)
+    assert row["status"] == "revoked"
+
+    audit = client.get("/admin/audit?limit=50&offset=0", headers=h).json()
+    actions = [a.get("action") for a in audit.get("items", [])]
+    # revoke and approve should be recorded (we revoke next, then approve)
+    assert "revoke" in actions or any("revoke" in str(a).lower() for a in actions)
+
+    # Approve -> 200, status becomes approved, audit entry appears
+    r = client.post(f"/admin/devices/{did}/approve", headers=h)
+    assert r.status_code == 200, r.text
+
+    devices = client.get("/admin/devices", headers=h).json()
+    row = next(d for d in devices if d["device_id"] == did)
+    assert row["status"] == "approved"
+
+    audit = client.get("/admin/audit?limit=50&offset=0", headers=h).json()
+    actions = [a.get("action") for a in audit.get("items", [])]
+    assert any("approve" in str(a).lower() for a in actions)
+
+
+def test_09_write_endpoints_auth_rejection(client, monkeypatch):
+    monkeypatch.setenv("MDM_ADMIN_PASSWORD", "pw")
+    # unauthenticated -> 401 on all three write endpoints
+    dev = client.post("/auth/register", json={"device_name": "authz-phone"}).json()
+    did = dev["device_id"]
+    for path, body in [
+        (f"/admin/devices/{did}/commands", {"command": "LOCK"}),
+        (f"/admin/devices/{did}/revoke", None),
+        (f"/admin/devices/{did}/approve", None),
+    ]:
+        r = client.post(path, json=body) if body is not None else client.post(path)
+        assert r.status_code == 401, (path, r.status_code)
+
+    # device-scope token -> 403 on all three write endpoints
+    h = {"Authorization": f"Bearer {dev['token']}"}
+    for path, body in [
+        (f"/admin/devices/{did}/commands", {"command": "LOCK"}),
+        (f"/admin/devices/{did}/revoke", None),
+        (f"/admin/devices/{did}/approve", None),
+    ]:
+        r = client.post(path, json=body, headers=h) if body is not None else client.post(path, headers=h)
+        assert r.status_code == 403, (path, r.status_code)
