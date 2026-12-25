@@ -22,9 +22,11 @@ with the same MDM_ADMIN_JWT_SECRET. Only allow-listed Telegram users may invoke 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -33,8 +35,12 @@ from pydantic import BaseModel
 
 from .db import get_db
 from .security import create_access_token
+from . import telegram_transport as _tt
+from . import update_dedup as _dedup
 
 router = APIRouter(tags=["telegram"])
+
+_rt = _tt.runtime()
 
 _TELEGRAM_API = "https://api.telegram.org"
 
@@ -123,13 +129,153 @@ def _health_lines(h: dict | None) -> list[str]:
     return [line]
 
 
+_OUTBOUND_MAX_ATTEMPTS = 3
+_OUTBOUND_TOTAL_CAP_SECONDS = 30.0  # hard cap per logical send across attempts
+_OUTBOUND_RETRY_AFTER_CAP = 30      # cap for Telegram 429 retry_after honoring
+
+
+def _sanitize_outbound_err(exc: BaseException) -> str:
+    # Never include token/chat/payload; exception repr may contain URL with token
+    # in httpx, so collapse to a stable category only.
+    name = type(exc).__name__
+    if name in ("ConnectError", "ConnectTimeout", "NewConnectionError"):
+        return "connect_failure"
+    if name in ("ReadTimeout", "WriteTimeout", "PoolTimeout"):
+        return "read_timeout_ambiguous"
+    if name == "TimeoutException":
+        return "timeout_ambiguous"
+    return "request_error"
+
+
+def _is_permanent_status(status: int) -> bool:
+    return status in (400, 401, 403, 404)
+
+
+def _is_transient_status(status: int) -> bool:
+    return 500 <= status < 600 or status == 429
+
+
+def _sanitize_outbound_err(exc: BaseException) -> str:
+    # Never include token/chat/payload; httpx exception repr may embed the URL
+    # (with token). Collapse to a stable category only.
+    name = type(exc).__name__
+    if name in ("ConnectError", "ConnectTimeout", "NewConnectionError"):
+        return "connect_failure"
+    if name in ("ReadTimeout", "WriteTimeout", "PoolTimeout"):
+        return "read_timeout_ambiguous"
+    if name == "TimeoutException":
+        return "timeout_ambiguous"
+    return "request_error"
+
+
+async def _post_with_retry(method: str, payload: dict) -> None:
+    """Bounded retry for one outbound call.
+
+    - Retry only: connection failures (delivery not known to have occurred),
+      HTTP 5xx, and HTTP 429 (honoring retry_after, capped).
+    - NO retry: permanent 400/401/403/404.
+    - NO retry on ambiguous read timeout AFTER the request may have been sent
+      (could duplicate parent notifications) -> counted as ambiguous.
+    - Total duration capped; attempts max 3.
+
+    The actual HTTP call is dispatched in a worker thread so the event loop and
+    webhook response path never block; the sync httpx.post is mock-friendly for
+    tests (they monkeypatch app.telegram.httpx.post).
+    """
+    url = f"{_TELEGRAM_API}/bot{_bot_token()}/{method}"
+    deadline = time.monotonic() + _OUTBOUND_TOTAL_CAP_SECONDS
+    attempt = 0
+    last_err = None
+    while attempt < _OUTBOUND_MAX_ATTEMPTS:
+        attempt += 1
+        try:
+            r = await asyncio.to_thread(
+                httpx.post, url, json=payload, timeout=10
+            )
+            status = getattr(r, "status_code", None)
+            if status == 200:
+                _rt.outbound_sent()
+                return
+            if _is_permanent_status(status):
+                # Permanent: no retry. Count as failed (not ambiguous).
+                _rt.outbound_failed(f"http_{status}")
+                return
+            if _is_transient_status(status):
+                # 5xx/429: Telegram did not accept -> retryable.
+                if time.monotonic() + 1 > deadline:
+                    _rt.outbound_failed("total_cap_exceeded")
+                    return
+                retry_after = None
+                if status == 429:
+                    ra = r.headers.get("retry_after") if hasattr(r, "headers") else None
+                    try:
+                        retry_after = float(ra) if ra is not None else None
+                    except (TypeError, ValueError):
+                        retry_after = None
+                if retry_after is not None:
+                    if retry_after > _OUTBOUND_RETRY_AFTER_CAP:
+                        # Defer rather than retry prematurely; report failure.
+                        _rt.outbound_failed("retry_after_exceeds_cap")
+                        return
+                    wait = min(retry_after, max(0.0, deadline - time.monotonic()))
+                else:
+                    wait = _rt.backoff_delay(attempt, base=1.0, cap=8.0)
+                await asyncio.sleep(wait)
+                continue
+            # Other non-200: treat as failed, no retry.
+            _rt.outbound_failed(f"http_{status}")
+            return
+        except httpx.ConnectError as exc:
+            # Connection failure: delivery known NOT to have occurred -> safe retry.
+            last_err = _sanitize_outbound_err(exc)
+            if time.monotonic() + 1 > deadline or attempt >= _OUTBOUND_MAX_ATTEMPTS:
+                _rt.outbound_failed(last_err)
+                return
+            await asyncio.sleep(_rt.backoff_delay(attempt, base=1.0, cap=8.0))
+            continue
+        except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout,
+                httpx.TimeoutException) as exc:
+            # Ambiguous: the request MAY have reached Telegram. Do NOT blind retry.
+            _rt.outbound_ambiguous(_sanitize_outbound_err(exc))
+            return
+        except httpx.HTTPError as exc:
+            _rt.outbound_failed(_sanitize_outbound_err(exc))
+            return
+        except Exception as exc:  # pragma: no cover - defensive
+            _rt.outbound_failed(type(exc).__name__)
+            return
+    _rt.outbound_failed("max_attempts")
+
+
+async def _send_message_async(chat_id: int, text: str) -> None:
+    """Async send with bounded retries; awaited by the webhook/poller so the
+    response path is not blocked by sleeps (uses asyncio.sleep, not thread sleep).
+    """
+    await _post_with_retry("sendMessage", {"chat_id": chat_id, "text": text})
+
+
 def _send_message(chat_id: int, text: str) -> None:
-    """Best-effort send; logs failures without leaking secrets."""
-    url = f"{_TELEGRAM_API}/bot{_bot_token()}/sendMessage"
+    """Best-effort send with bounded retries (contract unchanged: sync, None).
+
+    If called from a thread without a running loop, executes the bounded retry
+    in that thread (bounded by total cap). Callers inside the event loop should
+    use _send_message_async so the loop is not blocked; the webhook/poller await
+    that path.
+    """
     try:
-        httpx.post(url, json={"chat_id": chat_id, "text": text}, timeout=10)
-    except Exception as exc:  # pragma: no cover - network best-effort
-        print(f"telegram sendMessage failed: {exc}")
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_post_with_retry("sendMessage", {"chat_id": chat_id, "text": text}))
+        return
+    # Running loop but sync caller (e.g. thread): run in a dedicated loop thread
+    # to avoid blocking this thread on the loop; bounded by the retry total cap.
+    import concurrent.futures
+
+    def _run() -> None:
+        asyncio.run(_post_with_retry("sendMessage", {"chat_id": chat_id, "text": text}))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        ex.submit(_run).result(timeout=_OUTBOUND_TOTAL_CAP_SECONDS + 5)
 
 
 _MENU_KB = {
@@ -146,38 +292,61 @@ _MENU_KB = {
 }
 
 
+async def _send_menu_async(chat_id: int) -> None:
+    await _post_with_retry(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": "MDM control menu. Pick an action. "
+            "For device-specific actions, reply with the device id after the command, e.g. /lock <device>, /location <device>.\n\n"
+            "• Devices / Status — LIVE 🟢 Online / 🔴 Offline (last seen Xm ago) badge (3-min window; never just 'registered').\n"
+            "• Lock all / Unlock all — every device.\n"
+            "• Location — last known coords + Maps link; if none, queues a one-shot fetch.\n"
+            "• Start/Stop live location — starts/stops the foreground location service (posts ~30s).\n"
+            "• Usage — today's top-5 apps; if none, queues a one-shot fetch.\n\n"
+            "/location and /usage auto-queue a fetch when no fresh report exists.",
+            "reply_markup": _MENU_KB,
+        },
+    )
+
+
 def _send_menu(chat_id: int) -> None:
-    url = f"{_TELEGRAM_API}/bot{_bot_token()}/sendMessage"
+    """Sync menu send; runs bounded retry (see _send_message)."""
     try:
-        httpx.post(
-            url,
-            json={
-                "chat_id": chat_id,
-                "text": "MDM control menu. Pick an action. "
-                "For device-specific actions, reply with the device id after the command, e.g. /lock <device>, /location <device>.\n\n"
-                "• Devices / Status — LIVE 🟢 Online / 🔴 Offline (last seen Xm ago) badge (3-min window; never just 'registered').\n"
-                "• Lock all / Unlock all — every device.\n"
-                "• Location — last known coords + Maps link; if none, queues a one-shot fetch.\n"
-                "• Start/Stop live location — starts/stops the foreground location service (posts ~30s).\n"
-                "• Usage — today's top-5 apps; if none, queues a one-shot fetch.\n\n"
-                "/location and /usage auto-queue a fetch when no fresh report exists.",
-                "reply_markup": _MENU_KB,
-            },
-            timeout=10,
-        )
-    except Exception as exc:  # pragma: no cover - network best-effort
-        print(f"telegram sendMessage(menu) failed: {exc}")
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_send_menu_async(chat_id))
+        return
+    import concurrent.futures
+
+    def _run() -> None:
+        asyncio.run(_send_menu_async(chat_id))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        ex.submit(_run).result(timeout=_OUTBOUND_TOTAL_CAP_SECONDS + 5)
 
 
-def _answer_callback(query_id: str, text: str | None = None) -> None:
-    url = f"{_TELEGRAM_API}/bot{_bot_token()}/answerCallbackQuery"
+async def _answer_callback_async(query_id: str, text: str | None = None) -> None:
     payload: dict = {"callback_query_id": query_id}
     if text:
         payload["text"] = text
+    await _post_with_retry("answerCallbackQuery", payload)
+
+
+def _answer_callback(query_id: str, text: str | None = None) -> None:
+    """Sync callback ack; runs bounded retry (see _answer_callback_async)."""
     try:
-        httpx.post(url, json=payload, timeout=10)
-    except Exception as exc:  # pragma: no cover
-        print(f"telegram answerCallbackQuery failed: {exc}")
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_answer_callback_async(query_id, text))
+        return
+    import concurrent.futures
+
+    def _run() -> None:
+        asyncio.run(_answer_callback_async(query_id, text))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        ex.submit(_run).result(timeout=_OUTBOUND_TOTAL_CAP_SECONDS + 5)
 
 
 def _handle_callback(chat_id: int, message_id: int, query_id: str, data: str) -> None:
@@ -559,48 +728,108 @@ async def telegram_webhook(
         if x_telegram_bot_api_secret_token != secret:
             raise HTTPException(403, "invalid webhook secret")
 
+    # Mutual exclusion: only one local transport processes updates.
+    mode = _transport_mode()
+    if mode == "polling":
+        # Polling owns updates; reject webhook cleanly without processing.
+        _rt.note_transport_error("webhook_rejected_polling_mode")
+        raise HTTPException(409, "updates are handled via polling; webhook disabled")
+    if mode == "disabled":
+        # No transport processes updates. Fail closed.
+        _rt.note_transport_error("webhook_rejected_disabled_mode")
+        raise HTTPException(503, "telegram transport disabled")
+
     body = await request.json()
     update = _TelegramUpdate(**body) if body else None
     if update is None:
         return {"ok": True}
 
+    # Durable dedup claim BEFORE any side effect. Duplicate processed updates
+    # must never re-execute; concurrent duplicates must not run simultaneously.
+    # Unresolved failures are not silently re-executed (mark_failed, no retry).
+    conn = None
+    claimed_update_id = None
+    if update.update_id is not None:
+        verdict, conn = _dedup_claim(int(update.update_id))
+        if verdict == "processed":
+            return {"ok": True}  # already completed; ack and skip
+        if verdict in ("processing", "failed", "duplicate", "error"):
+            # In-progress/duplicate/failed: do not execute concurrently or again.
+            if verdict == "failed":
+                _rt.note_transport_error("duplicate_failed_update_skipped")
+            return {"ok": True}
+        if verdict == "claimed":
+            claimed_update_id = int(update.update_id)
+            _rt.note_update()
+
     # Inline-button taps (callback_query) — same allowlist, same handlers.
-    if update.callback_query:
-        cq = update.callback_query
-        chat = (cq.get("message") or {}).get("chat") or {}
-        from_ = cq.get("from") or {}
+    async def _dispatch() -> dict:
+        if update.callback_query:
+            cq = update.callback_query
+            chat = (cq.get("message") or {}).get("chat") or {}
+            from_ = cq.get("from") or {}
+            chat_id = chat.get("id")
+            user_id = from_.get("id")
+            if chat_id is None or user_id is None:
+                # Best-effort ack (bounded); response path is not blocked long.
+                await _answer_callback_async(cq.get("id", ""), None)
+                return {"ok": True}
+            if user_id not in _allowed_ids():
+                print(f"telegram: rejected unauthorized callback user_id={user_id}")
+                await _answer_callback_async(cq.get("id", ""), "Not authorized.")
+                return {"ok": True}
+            _handle_callback(chat_id, (cq.get("message") or {}).get("message_id", 0), cq.get("id", ""), cq.get("data", ""))
+            return {"ok": True}
+
+        if not update.message:
+            return {"ok": True}  # ignore non-message updates (edits, etc.)
+
+        msg = update.message
+        chat = msg.get("chat", {})
+        user = msg.get("from", {})
         chat_id = chat.get("id")
-        user_id = from_.get("id")
+        user_id = user.get("id")
+        text = msg.get("text", "")
+
         if chat_id is None or user_id is None:
-            _answer_callback(cq.get("id", ""), None)
             return {"ok": True}
         if user_id not in _allowed_ids():
-            print(f"telegram: rejected unauthorized callback user_id={user_id}")
-            _answer_callback(cq.get("id", ""), "Not authorized.")
+            # Do not leak existence: reply minimally and log.
+            print(f"telegram: rejected unauthorized user_id={user_id}")
+            # Await async send (bounded retry; asyncio.sleep, not thread sleep).
+            await _send_message_async(chat_id, "Not authorized.")
             return {"ok": True}
-        _handle_callback(chat_id, (cq.get("message") or {}).get("message_id", 0), cq.get("id", ""), cq.get("data", ""))
+
+        _handle_command(chat_id, text)
         return {"ok": True}
 
-    if not update.message:
-        return {"ok": True}  # ignore non-message updates (edits, etc.)
-
-    msg = update.message
-    chat = msg.get("chat", {})
-    user = msg.get("from", {})
-    chat_id = chat.get("id")
-    user_id = user.get("id")
-    text = msg.get("text", "")
-
-    if chat_id is None or user_id is None:
-        return {"ok": True}
-    if user_id not in _allowed_ids():
-        # Do not leak existence: reply minimally and log.
-        print(f"telegram: rejected unauthorized user_id={user_id}")
-        _send_message(chat_id, "Not authorized.")
-        return {"ok": True}
-
-    _handle_command(chat_id, text)
-    return {"ok": True}
+    try:
+        result = await _dispatch()
+    except Exception as exc:
+        # Only a sanitized, non-sensitive error is persisted to the ledger.
+        if claimed_update_id is not None and conn is not None:
+            _mark_failed(claimed_update_id, conn, type(exc).__name__)
+        _rt.note_transport_error("webhook_handler_error")
+        raise
+    finally:
+        # If we claimed this update and it completed without exception, mark it
+        # processed so duplicates are suppressed. (On exception we mark failed.)
+        if claimed_update_id is not None and conn is not None:
+            try:
+                # Determine state: if a failure path already set 'failed', leave it.
+                row = conn.execute(
+                    "SELECT state FROM telegram_updates WHERE update_id=?",
+                    (claimed_update_id,),
+                ).fetchone()
+                if row and row[0] in ("processing", "received"):
+                    _dedup.mark_processed(conn, claimed_update_id)
+                    conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+    return result
 
 
 def assert_configured_for_tests() -> None:
@@ -627,8 +856,59 @@ _offset = 0                 # shared getUpdates offset
 _poller_task: asyncio.Task | None = None
 
 
+def _transport_mode() -> str:
+    """Configured transport mode from the authoritative resolver (fail-closed)."""
+    _rt.refresh_config()
+    return _rt.configured_mode()
+
+
+def _webhook_processing_enabled() -> bool:
+    # Webhook only processes updates when configured mode is 'webhook'.
+    return _transport_mode() == "webhook"
+
+
 def _use_polling() -> bool:
-    return os.environ.get("TELEGRAM_USE_POLLING", "true").lower() in ("1", "true", "yes", "on")
+    # Compatibility shim: true only when the resolved configured mode is polling.
+    # Existing tests/ops may call this; the authoritative decision is _transport_mode().
+    return _transport_mode() == "polling"
+
+
+def _dedup_claim(update_id: int) -> tuple[str, object | None]:
+    """Atomically claim update_id in the durable ledger.
+
+    Returns (verdict, conn) where verdict is one of claimed/processed/processing/
+    failed/duplicate. Returns (verdict, None) when the DB is unavailable.
+    Caller must commit after any state transition.
+    """
+    try:
+        conn = get_db()
+        verdict = _dedup.claim_update(conn, update_id)
+        return verdict, conn
+    except Exception:
+        # Fail closed: if we cannot durably dedup, do not process (avoid dupes).
+        return "error", None
+
+
+def _mark_processed(update_id: int, conn) -> None:
+    try:
+        _dedup.mark_processed(conn, update_id)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def _mark_failed(update_id: int, conn, err: str) -> None:
+    try:
+        _dedup.mark_failed(conn, update_id, err)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
 
 def _extract_update(update: dict) -> tuple[int, int, str] | None:
@@ -647,11 +927,26 @@ def _extract_update(update: dict) -> tuple[int, int, str] | None:
 
 
 async def _poll_updates(client: httpx.AsyncClient) -> None:
-    """Long-poll getUpdates and dispatch allowed messages. Runs until stopped."""
+    """Long-poll getUpdates and dispatch allowed messages with durable dedup.
+
+    Runs until stopped. Only runs in 'polling' mode (authoritative resolver).
+    On 409 (remote conflict) uses bounded exponential backoff with jitter and
+    records last_409_at / conflict_409 runtime state. Never calls
+    setWebhook/deleteWebhook and never clears pending updates.
+    """
     global _offset
+    mode = _transport_mode()
+    if mode != "polling":
+        _rt.set_worker_active(False)
+        _rt._set_runtime("disabled")
+        print("telegram polling: not started (configured mode != polling)")
+        return
+
     token = _bot_token()
     url = f"{_TELEGRAM_API}/bot{token}/getUpdates"
     backoff_idx = 0
+    _rt.set_worker_active(True)
+    _rt._set_runtime("running")
     while True:
         try:
             r = await client.get(
@@ -660,68 +955,134 @@ async def _poll_updates(client: httpx.AsyncClient) -> None:
                 timeout=_POLL_TIMEOUT + 5,
             )
             if r.status_code == 409:
-                # Another poller/webhook is active; back off and retry.
-                print("telegram polling: 409 conflict (another poller/webhook active), backing off")
-                await asyncio.sleep(5)
+                # Remote conflict (another poller/webhook holds the token).
+                # Report degraded/conflict_409; back off with jitter; do NOT
+                # alter Telegram remote config.
+                _rt.note_409()
+                _rt._set_runtime("conflict_409")
+                delay = _rt.backoff_delay(backoff_idx + 1)
+                print("telegram polling: 409 conflict, backing off (jitter)")
+                await asyncio.sleep(delay)
+                backoff_idx += 1
                 continue
             if r.status_code != 200:
-                print(f"telegram polling: HTTP {r.status_code}, backing off")
-                await asyncio.sleep(_POLL_BACKOFF[min(backoff_idx, len(_POLL_BACKOFF) - 1)])
+                _rt.note_transport_error(f"poll_http_{r.status_code}")
+                await asyncio.sleep(_rt.backoff_delay(backoff_idx + 1, base=1.0, cap=16.0))
                 backoff_idx += 1
                 continue
             data = r.json()
             backoff_idx = 0
             for update in data.get("result", []):
-                _offset = max(_offset, int(update.get("update_id", 0)) + 1)
+                uid = int(update.get("update_id", 0))
+                # Claim durably BEFORE any side effect.
+                try:
+                    conn = get_db()
+                    verdict = _dedup.claim_update(conn, uid)
+                except Exception:
+                    conn = None
+                    verdict = "error"
+                if verdict in ("processed", "processing", "failed", "duplicate", "error"):
+                    # Duplicate/in-progress/failed: ack via offset advance, skip.
+                    if conn is not None:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        conn.close()
+                    _offset = max(_offset, uid + 1)
+                    continue
+                # claimed (state='received') -> processing
+                try:
+                    _dedup.begin_processing(conn, uid)
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 # Inline-button taps first.
                 cq = update.get("callback_query")
+                ok = True
                 if cq:
                     chat = (cq.get("message") or {}).get("chat") or {}
                     from_ = cq.get("from") or {}
                     chat_id, user_id = chat.get("id"), from_.get("id")
                     if chat_id is None or user_id is None:
-                        continue
-                    if int(user_id) not in _allowed_ids():
+                        ok = False
+                    elif int(user_id) not in _allowed_ids():
                         print(f"telegram polling: rejected unauthorized callback user_id={user_id}")
                         await asyncio.to_thread(_answer_callback, cq.get("id", ""), "Not authorized.")
-                        continue
-                    await asyncio.to_thread(
-                        _handle_callback,
-                        int(chat_id),
-                        (cq.get("message") or {}).get("message_id", 0),
-                        cq.get("id", ""),
-                        cq.get("data", ""),
-                    )
-                    continue
-                parsed = _extract_update(update)
-                if parsed is None:
-                    continue
-                chat_id, user_id, text = parsed
-                if user_id not in _allowed_ids():
-                    # Mirror the webhook: reply minimally, log (do not leak token).
-                    print(f"telegram polling: rejected unauthorized user_id={user_id}")
-                    _send_message(chat_id, "Not authorized.")
-                    continue
-                # Dispatch on a thread so the event loop stays responsive.
-                await asyncio.to_thread(_handle_command, chat_id, text)
-        except (httpx.HTTPError, asyncio.CancelledError):
-            if isinstance(sys.exc_info()[1], asyncio.CancelledError):
-                raise
-            print("telegram polling: network error, backing off")
-            await asyncio.sleep(_POLL_BACKOFF[min(backoff_idx, len(_POLL_BACKOFF) - 1)])
+                    else:
+                        await asyncio.to_thread(
+                            _handle_callback,
+                            int(chat_id),
+                            (cq.get("message") or {}).get("message_id", 0),
+                            cq.get("id", ""),
+                            cq.get("data", ""),
+                        )
+                else:
+                    parsed = _extract_update(update)
+                    if parsed is None:
+                        ok = False
+                    else:
+                        chat_id, user_id, text = parsed
+                        if user_id not in _allowed_ids():
+                            print(f"telegram polling: rejected unauthorized user_id={user_id}")
+                            _send_message(chat_id, "Not authorized.")
+                        else:
+                            await asyncio.to_thread(_handle_command, chat_id, text)
+                if ok:
+                    try:
+                        _dedup.mark_processed(conn, uid)
+                        conn.commit()
+                        _rt.note_update()
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                else:
+                    # Ignored/invalid/unauthorized still count as handled: do not
+                    # leave it stuck in 'processing' (would show as stuck). Mark
+                    # failed (non-retryable) or skip; for unauthorized we mark
+                    # failed to avoid re-processing loops.
+                    try:
+                        _dedup.mark_failed(conn, uid, "ignored_or_unauthorized")
+                        conn.commit()
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                _offset = max(_offset, uid + 1)
+        except asyncio.CancelledError:
+            raise
+        except (httpx.HTTPError,):
+            _rt.note_transport_error("poll_network_error")
+            await asyncio.sleep(_rt.backoff_delay(backoff_idx + 1, base=1.0, cap=16.0))
             backoff_idx += 1
         except Exception as exc:  # never let the poller kill FastAPI
-            print(f"telegram polling: unexpected error: {exc}")
+            _rt.note_transport_error("poll_unexpected_error")
             await asyncio.sleep(2)
 
 
 def start_polling() -> asyncio.Task | None:
-    """Start the getUpdates poller as an asyncio task. Idempotent. Returns the task or None."""
+    """Start the getUpdates poller via the transport runtime (mode-aware).
+
+    Only starts when the authoritative configured mode is 'polling'. Idempotent.
+    Returns the task or None (disabled/webhook/no token/empty allowlist).
+    """
     global _poller_task
     if _poller_task and not _poller_task.done():
         return _poller_task
-    if not _use_polling():
-        print("telegram polling: disabled (TELEGRAM_USE_POLLING=false)")
+    mode = _transport_mode()
+    if mode != "polling":
+        print(f"telegram polling: not started (configured mode={mode})")
         return None
     if not _bot_token_or_none():
         print("telegram polling: TELEGRAM_BOT_TOKEN not set, skipping poller")
@@ -733,7 +1094,7 @@ def start_polling() -> asyncio.Task | None:
     async def _runner() -> None:
         try:
             async with httpx.AsyncClient() as client:
-                print("telegram polling: started (getUpdates)")
+                print("telegram polling: started (getUpdates, dedup enabled)")
                 await _poll_updates(client)
         except asyncio.CancelledError:
             print("telegram polling: cancelled")
@@ -744,6 +1105,8 @@ def start_polling() -> asyncio.Task | None:
     try:
         loop = asyncio.get_running_loop()
         _poller_task = loop.create_task(_runner())
+        _rt.set_worker_active(True)
+        _rt._set_runtime("running")
         return _poller_task
     except RuntimeError:
         # No running loop (e.g. called at import); startup handles it instead.
@@ -756,3 +1119,7 @@ def stop_polling() -> None:
     if _poller_task and not _poller_task.done():
         _poller_task.cancel()
     _poller_task = None
+    _rt.set_worker_active(False)
+    with _rt._lock:
+        if _rt._runtime_state in ("running", "idle"):
+            _rt._runtime_state = "disabled"

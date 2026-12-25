@@ -43,6 +43,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("MDM_BASE_URL", "http://testserver")
     # Disable the live poller in tests (fake token; we test dispatch via webhook).
     monkeypatch.setenv("TELEGRAM_USE_POLLING", "false")
+    # Explicit webhook URL so legacy resolution selects "webhook" (not disabled)
+    # while the poller stays off — matching how these tests dispatch updates.
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_URL", "https://example.test/hook")
     db_mod.DB_PATH = tmp_path / "test.db"
     db_mod.init_db()
     with TestClient(app) as c:
