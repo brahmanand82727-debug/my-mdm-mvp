@@ -75,51 +75,43 @@ object UsageUploader {
     }
 
     private fun ensureUsageAccess(context: Context) {
-        if (!hasUsageAccess(context)) {
-            throw IllegalStateException(
-                "Usage Access not granted. Enable 'Allowed' for ${context.packageName} in Settings > Apps > Special access > Usage access."
+        val state = UsageAccess.check(
+            context,
+            UsageAccess.todayStartMillis(),
+            System.currentTimeMillis(),
+        )
+        when (state) {
+            com.example.mdm.admin.PermState.GRANTED -> Unit
+            com.example.mdm.admin.PermState.GRANTED_NO_DATA ->
+                Log.w(TAG, "usage allowed but no data for today's interval; uploading empty")
+            com.example.mdm.admin.PermState.DENIED -> throw IllegalStateException(
+                "Usage Access not granted. Enable 'Allowed' for ${context.packageName} in Settings > Apps > Special access > Usage access.",
+            )
+            com.example.mdm.admin.PermState.INDETERMINATE -> throw IllegalStateException(
+                "Usage Access could not be verified (indeterminate). Check Special access > Usage access for ${context.packageName}.",
             )
         }
     }
 
     /**
-     * Robustly check the GET_USAGE_STATS app-op for this app.
-     *
-     * The previous implementation used methods.firstOrNull{...} + reflective
-     * invoke, which could silently resolve a wrong overload / throw and default
-     * to false even when the op was granted -> REPORT_USAGE failed with
-     * "Usage Access not granted" on a correctly-configured device. We now resolve
-     * the exact (int,int,String) overload explicitly and fall back to the
-     * 2-arg self form, logging the raw mode so failures are diagnosable.
+     * Checks whether usage access is currently allowed (for the UI status line).
+     * Uses the shared, non-reflective AppOps probe (Task 2). Returns true only for
+     * GRANTED; DENIED/INDETERMINATE/GRANTED_NO_DATA surface via the state API.
      */
-    private fun usageAllowed(context: Context): Boolean {
-        val ops = context.getSystemService(android.app.AppOpsManager::class.java) ?: return false
-        val pkg = context.packageName
-        val uid = android.os.Process.myUid()
-        return runCatching {
-            // Canonical self-check: 2-arg (op, package) uses the calling uid.
-            val m2 = ops.javaClass.getMethod(
-                "checkOpNoThrow",
-                Int::class.javaPrimitiveType,
-                String::class.java,
-            )
-            val mode2 = m2.invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, pkg) as Int
-            Log.i(TAG, "usageAllowed: 2-arg mode=$mode2 (op=get_usage_stats, pkg=$pkg)")
-            if (mode2 == AppOpsManager.MODE_ALLOWED) return true
+    fun hasUsageAccess(context: Context): Boolean =
+        UsageAccess.check(
+            context,
+            UsageAccess.todayStartMillis(),
+            System.currentTimeMillis(),
+        ) == com.example.mdm.admin.PermState.GRANTED
 
-            // Fallback: 3-arg (op, uid, package) for pre-29/odd builds.
-            val mode3 = runCatching {
-                ops.javaClass.getMethod(
-                    "checkOpNoThrow",
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                    String::class.java,
-                ).invoke(ops, AppOpsManager.OPSTR_GET_USAGE_STATS, uid, pkg) as Int
-            }.getOrElse { -1 }
-            Log.i(TAG, "usageAllowed: 3-arg mode=$mode3 (uid=$uid)")
-            mode3 == AppOpsManager.MODE_ALLOWED
-        }.getOrDefault(false)
-    }
+    /** Full state for the UI / diagnostics (distinct from a boolean). */
+    fun usageAccessState(context: Context): com.example.mdm.admin.PermState =
+        UsageAccess.check(
+            context,
+            UsageAccess.todayStartMillis(),
+            System.currentTimeMillis(),
+        )
 
     private fun postUsage(context: Context, payload: JSONObject) {
         val token = ApiConfig.deviceToken(context)
@@ -146,7 +138,4 @@ object UsageUploader {
         intent.data = android.net.Uri.parse("package:${context.packageName}")
         runCatching { context.startActivity(intent) }
     }
-
-    /** Checks whether usage access is currently allowed (for the UI status line). */
-    fun hasUsageAccess(context: Context): Boolean = usageAllowed(context)
 }
