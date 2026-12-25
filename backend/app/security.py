@@ -22,7 +22,8 @@ def _admin_secret() -> str:
     return secret
 
 
-def create_access_token(subject: str, scope: str, ttl_minutes: int) -> str:
+def create_access_token(subject: str, scope: str, ttl_minutes: int,
+                       token_version: int | None = None) -> str:
     now = int(time.time())
     payload = {
         "sub": subject,
@@ -31,6 +32,10 @@ def create_access_token(subject: str, scope: str, ttl_minutes: int) -> str:
         "exp": now + ttl_minutes * 60,
         "jti": uuid.uuid4().hex,
     }
+    # Include the device token_version as 'ver' so revocation can compare it
+    # against devices.token_version on every request (stateless JWT + DB check).
+    if token_version is not None:
+        payload["ver"] = int(token_version)
     return jwt.encode(payload, _admin_secret(), algorithm=ALG)
 
 
