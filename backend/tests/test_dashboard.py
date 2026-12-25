@@ -217,3 +217,26 @@ def test_09_write_endpoints_auth_rejection(client, monkeypatch):
     ]:
         r = client.post(path, json=body, headers=h) if body is not None else client.post(path, headers=h)
         assert r.status_code == 403, (path, r.status_code)
+
+
+def test_10_system_health_schema_matches_appjs(client, monkeypatch):
+    """Regression: app.js renderHealth must read keys that /admin/system-health returns.
+
+    The backend telegram block exposes `stuck_processing_count` (telegram_runtime.health),
+    NOT `stuck_processing`. app.js previously read the wrong key and rendered `undefined`.
+    This pins the schema↔client contract so it cannot regress.
+    """
+    monkeypatch.setenv("MDM_ADMIN_PASSWORD", "pw")
+    token = _login(client, "pw").json()["token"]
+    h = {"Authorization": f"Bearer {token}"}
+    r = client.get("/admin/system-health", headers=h)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    tg = body.get("telegram", {})
+    # keys the backend actually returns (and app.js reads):
+    assert "stuck_processing_count" in tg, tg.keys()
+    assert "configured_mode" in tg and "runtime_state" in tg and "remote_webhook_status" in tg
+    # app.js must reference the correct key, not the old misspelled one
+    js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text()
+    assert "stuck_processing_count" in js
+    assert "telegram.stuck_processing," not in js  # the buggy read must be gone
