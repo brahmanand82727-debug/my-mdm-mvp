@@ -28,12 +28,12 @@ from contextlib import asynccontextmanager
 from .telegram import router as telegram_router, start_polling, stop_polling
 from pydantic import BaseModel, Field
 
-from .db import init_db, get_db
+from .db import init_db, get_db, upsert_device_health, get_device_health, audit_page, audit_count
 from .security import create_access_token, decode_token, hash_password, verify_password
 from .scheduler import CronError, next_run
 from .telegram import router as telegram_router
 
-ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"}
+ALLOWED_COMMANDS = {"LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"}
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
@@ -84,7 +84,7 @@ class RegisterResponse(BaseModel):
 
 
 class CommandRequest(BaseModel):
-    command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"]
+    command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"]
 
 
 class CommandResponse(BaseModel):
@@ -102,6 +102,28 @@ class DeviceOut(BaseModel):
     model: str | None
     last_seen: str
     status: str
+
+
+class DeviceHealthReport(BaseModel):
+    battery_percent: int = Field(ge=0, le=100)
+    charging_state: Literal["charging", "discharging", "full", "unknown"]
+    network_type: Literal["wifi", "cellular", "offline", "other", "unknown"]
+    android_version: str | None = None
+    sdk_int: int | None = None
+    observed_at: str  # client collection time (ISO-8601, UTC)
+
+
+class DeviceHealthOut(BaseModel):
+    device_id: str
+    battery_percent: int
+    charging_state: str
+    network_type: str
+    android_version: str | None
+    sdk_int: int | None
+    observed_at: str
+    received_at: str
+    freshness_seconds: int | None
+    stale: bool
 
 
 # --------------------------------------------------------------------------- #
@@ -202,6 +224,184 @@ def device_dep(authorization: Annotated[str, Header()] = "") -> dict:
     if payload.get("scope") != "device":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "device scope required")
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Phase 2A — device health telemetry store + parent/leader read APIs
+# ---------------------------------------------------------------------------
+
+ONLINE_WINDOW_SEC = 3 * 60  # same "online" rule the Telegram bot uses (3 min)
+
+def _parse_utc(iso: str) -> datetime:
+    """Parse an ISO-8601 timestamp; reject non-UTC-offset / non-ISO input."""
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid timestamp")
+    if dt.tzinfo is None:
+        # Assume UTC if the client omitted an offset (documented convention).
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _health_out(row, received_at: str) -> DeviceHealthOut:
+    observed = _parse_utc(row["observed_at"])
+    freshness = int((datetime.now(timezone.utc) - observed).total_seconds())
+    return DeviceHealthOut(
+        device_id=row["device_id"],
+        battery_percent=row["battery_percent"],
+        charging_state=row["charging_state"],
+        network_type=row["network_type"],
+        android_version=row["android_version"],
+        sdk_int=row["sdk_int"],
+        observed_at=row["observed_at"],
+        received_at=received_at,
+        freshness_seconds=max(0, freshness),
+        stale=freshness > ONLINE_WINDOW_SEC,
+    )
+
+
+@app.post("/device/health", response_model=DeviceHealthOut, status_code=200)
+def report_device_health(req: DeviceHealthReport, device: dict = Depends(device_dep)):
+    """Store a device's latest health snapshot. Device identity comes from the
+    verified JWT (never a client-supplied device_id)."""
+    device_id = device["sub"]
+    # Validate the client timestamp up front (422 on malformed input).
+    try:
+        _parse_utc(req.observed_at)
+    except Exception:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid observed_at")
+    now = datetime.now(timezone.utc)
+    received_at = now.isoformat()
+    db = get_db()
+    try:
+        status_ = upsert_device_health(
+            db, device_id,
+            req.battery_percent, req.charging_state, req.network_type,
+            req.android_version, req.sdk_int, req.observed_at, received_at,
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(status.HTTP_409_CONFLICT, "device not registered")
+    row = get_device_health(db, device_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+    # If the report was stale, reflect the stored (newer) snapshot.
+    if status_ == "stale":
+        return _health_out(row, row["received_at"])
+    return _health_out(row, received_at)
+
+
+@app.get("/admin/overview")
+def admin_overview(_admin: dict = Depends(admin_dep)):
+    """Aggregate counts for the parent dashboard overview (single-admin boundary)."""
+    db = get_db()
+    total = db.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(seconds=ONLINE_WINDOW_SEC)).isoformat()
+    online = db.execute(
+        "SELECT COUNT(*) FROM devices WHERE last_seen >= ?", (cutoff,)
+    ).fetchone()[0]
+    offline = max(0, total - online)
+    low_batt = db.execute(
+        "SELECT COUNT(*) FROM device_health WHERE battery_percent < 20"
+    ).fetchone()[0]
+    pending = db.execute(
+        "SELECT COUNT(*) FROM commands WHERE status = 'queued'"
+    ).fetchone()[0]
+    latest = db.execute("SELECT MAX(received_at) FROM device_health").fetchone()[0]
+    return {
+        "total_devices": total,
+        "online_devices": online,
+        "offline_devices": offline,
+        "devices_below_20_battery": low_batt,
+        "pending_commands": pending,
+        "latest_telemetry_update": latest,
+    }
+
+
+@app.get("/admin/devices/{device_id}/health", response_model=DeviceHealthOut)
+def admin_device_health(device_id: str, _admin: dict = Depends(admin_dep)):
+    """Latest stored health snapshot for one device (read-only)."""
+    db = get_db()
+    row = get_device_health(db, device_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no telemetry for device")
+    return _health_out(row, row["received_at"])
+
+
+@app.get("/admin/audit")
+def admin_audit(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    device_id: str | None = Query(None),
+    _admin: dict = Depends(admin_dep),
+):
+    """Read-only, newest-first, paginated audit log (no tokens/secrets selected)."""
+    db = get_db()
+    rows = audit_page(db, limit, offset, device_id)
+    return {
+        "limit": limit,
+        "offset": offset,
+        "total": audit_count(db),
+        "items": [
+            {
+                "audit_id": r["audit_id"],
+                "command_id": r["command_id"],
+                "device_id": r["device_id"],
+                "action": r["action"],
+                "actor": r["actor"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/admin/system-health")
+def admin_system_health(_admin: dict = Depends(admin_dep)):
+    """Operational health. Unavailable metrics are reported as unknown."""
+    db = get_db()
+    # Database connectivity: a trivial query.
+    try:
+        db.execute("SELECT 1").fetchone()
+        db_ok = True
+    except sqlite3.Error:
+        db_ok = False
+
+    # Active device WebSocket connections (in-memory registry).
+    try:
+        active_ws = sum(len(socks) for socks in ACTIVE_WS.values())
+    except Exception:
+        active_ws = "unknown"
+
+    pending = db.execute(
+        "SELECT COUNT(*) FROM commands WHERE status = 'queued'"
+    ).fetchone()[0] if db_ok else "unknown"
+
+    # Telegram mode: reliably observable only via configured flags; do not
+    # claim polling is healthy from API health.
+    telegram_mode = "unknown"
+    try:
+        import os as _os
+        if _os.environ.get("TELEGRAM_WEBHOOK_URL"):
+            telegram_mode = "webhook"
+        elif _os.environ.get("TELEGRAM_USE_POLLING", "").lower() in ("1", "true", "yes"):
+            telegram_mode = "polling"
+        else:
+            telegram_mode = "unconfigured"
+    except Exception:
+        telegram_mode = "unknown"
+
+    return {
+        "api": "ok" if db_ok else "degraded",
+        "database": "ok" if db_ok else "unavailable",
+        "active_websocket_connections": active_ws,
+        "pending_command_queue": pending,
+        "telegram_mode": telegram_mode,
+    }
+
+
 
 
 class CommandResultRequest(BaseModel):
@@ -444,7 +644,7 @@ def admin_usage(device_id: str, _admin: dict = Depends(admin_dep)):
 # Scheduled commands (day/time based LOCK / UNLOCK / STATUS)
 # ---------------------------------------------------------------------------
 class ScheduleRequest(BaseModel):
-    command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE"]
+    command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"]
     cron: str = Field(min_length=9, max_length=100,
                       description="5-field cron: minute hour dom month dow (UTC)")
 

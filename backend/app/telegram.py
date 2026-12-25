@@ -97,6 +97,32 @@ def _admin_get(path: str) -> httpx.Response:
     return httpx.get(f"{_self_base()}{path}", headers=_api_headers(), timeout=10)
 
 
+def _fetch_health(device_id: str) -> dict | None:
+    """Latest stored health snapshot via the read-only admin API, or None."""
+    try:
+        r = _admin_get(f"/admin/devices/{device_id}/health")
+        if r.status_code == 200:
+            return r.json()
+        return None
+    except Exception:
+        return None
+
+
+def _health_lines(h: dict | None) -> list[str]:
+    """Format health telemetry; distinguish unavailable from offline."""
+    if not h:
+        return ["Health: unavailable (no telemetry report yet)"]
+    battery = h.get("battery_percent")
+    charging = (h.get("charging_state") or "unknown").capitalize()
+    network = (h.get("network_type") or "unknown").capitalize()
+    observed = h.get("observed_at") or "unknown"
+    stale = h.get("stale")
+    line = f"Battery: {battery}%\nCharging: {charging}\nNetwork: {network}\nLast Health Update: {observed}"
+    if stale:
+        line += "\nNote: telemetry may be stale"
+    return [line]
+
+
 def _send_message(chat_id: int, text: str) -> None:
     """Best-effort send; logs failures without leaking secrets."""
     url = f"{_TELEGRAM_API}/bot{_bot_token()}/sendMessage"
@@ -301,13 +327,15 @@ def _handle_command(chat_id: int, text: str) -> None:
             sched = db.execute(
                 "SELECT COUNT(*) c FROM schedules WHERE device_id=? AND enabled=1", (did,)
             ).fetchone()["c"]
+            health = _fetch_health(did)
             msg = (
                 f"Device: {dev['device_name']} ({did})\n"
                 f"Live: {_online_badge(dev['last_seen'])}\n"
                 f"Registered status: {dev['status']}\n"
                 f"Last seen: {dev['last_seen']}\n"
                 f"Queued commands: {pending}\n"
-                f"Active schedules: {sched}"
+                f"Active schedules: {sched}\n"
+                + "\n".join(_health_lines(health))
             )
             if last_cmd:
                 msg += f"\nLast command: {last_cmd['command']} -> {last_cmd['status']} ({last_cmd['created_at']})"

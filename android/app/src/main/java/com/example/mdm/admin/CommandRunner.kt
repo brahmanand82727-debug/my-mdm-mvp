@@ -69,6 +69,14 @@ object CommandRunner {
                 { CommandResult.Failure("REPORT_USAGE", it.message ?: "usage upload failed") },
             )
 
+            // One-shot: collect battery/network/Android health and upload.
+            "REPORT_HEALTH" -> runCatching {
+                com.example.mdm.telemetry.DeviceHealthUploader.uploadOnce(context)
+            }.fold(
+                { CommandResult.Success("REPORT_HEALTH") },
+                { CommandResult.Failure("REPORT_HEALTH", it.message ?: "health upload failed") },
+            )
+
             // Start the foreground location service (posts periodically to /device/location).
             "START_LIVE_LOCATION" -> {
                 val intent = Intent(context, LocationService::class.java)
