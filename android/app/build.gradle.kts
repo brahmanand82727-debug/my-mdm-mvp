@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.mdm"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10203
-        versionName = "1.2.3"
+        versionCode = 10301
+        versionName = "1.3.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
