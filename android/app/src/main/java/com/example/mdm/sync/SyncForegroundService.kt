@@ -134,6 +134,14 @@ class SyncForegroundService : Service() {
                 webSocket.close(1000, null)
             }
 
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                // Server-initiated close (e.g. 1012 service restart) or normal close:
+                // the previous code did not reconnect here, leaving the WS dead.
+                isConnected = false
+                Log.i(tag, "WS closed $code $reason -> scheduling reconnect")
+                if (shouldRun) scheduleReconnect()
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 isConnected = false
                 Log.w(tag, "WS failure: ${t.message}", t)
