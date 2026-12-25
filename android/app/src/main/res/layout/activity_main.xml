@@ -24,6 +24,26 @@
         android:fontFamily="monospace" />
 
     <Button
+        android:id="@+id/btnSetupAll"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:backgroundTint="#1565C0"
+        android:text="Setup All Permissions"
+        android:textColor="#FFFFFF"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/setupAllStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:textSize="12sp"
+        android:fontFamily="monospace"
+        tools:ignore="HardcodedText"
+        android:text="Tap Setup All Permissions to grant everything at once." />
+
+    <Button
         android:id="@+id/btnActivateAdmin"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
