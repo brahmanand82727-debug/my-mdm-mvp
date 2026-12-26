@@ -315,13 +315,44 @@ def test_start_sends_menu_keyboard(client, monkeypatch):
     r = _send(client, "/start")
     assert r.status_code == 200
     assert any("control menu" in t.lower() for t in sent_texts)
-    # Menu has buttons for all requested actions.
+    # Menu offers single-tap Location/Usage only; NO Start/Stop live location buttons.
     labels = [b["text"] for row in keyboards[0]["inline_keyboard"] for b in row]
-    for expected in ("Devices", "Status", "Lock all", "Unlock all", "Location",
-                     "Start live location", "Stop live location", "Usage"):
+    for expected in ("Devices", "Status", "Lock all", "Unlock all", "Location", "Usage"):
         assert expected in labels
+    assert "Start live location" not in labels
+    assert "Stop live location" not in labels
     datas = [b["callback_data"] for row in keyboards[0]["inline_keyboard"] for b in row]
-    assert "/location" in datas and "/start_live_location" in datas and "/usage" in datas
+    assert "/location" in datas and "/usage" in datas
+    assert "/start_live_location" not in datas
+    assert "/stop_live_location" not in datas
+
+
+
+
+def test_menu_has_no_live_start_stop_buttons_and_location_single_tap(client, monkeypatch):
+    """Telegram menu must offer single-tap Location (one-shot) only — no
+    Start/Stop live location buttons or callbacks. Backend API START/STOP still
+    work separately (covered by test_live_location.py)."""
+    keyboards: list[dict] = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        if "/sendMessage" in url:
+            if "reply_markup" in json:
+                keyboards.append(json["reply_markup"])
+            return FakeResp({"ok": True})
+        if "/commands" in url:
+            return FakeResp({"command_id": "abc", "status": "queued", "command": json["command"]})
+        return FakeResp({}, 200)
+
+    monkeypatch.setattr("app.telegram.httpx.post", fake_post)
+    r = _send(client, "/menu")
+    assert r.status_code == 200
+    assert keyboards, "menu keyboard not sent"
+    labels = [b["text"] for row in keyboards[0]["inline_keyboard"] for b in row]
+    datas = [b["callback_data"] for row in keyboards[0]["inline_keyboard"] for b in row]
+    assert "Location" in labels and "/location" in datas
+    assert "Start live location" not in labels and "/start_live_location" not in datas
+    assert "Stop live location" not in labels and "/stop_live_location" not in datas
 
 
 def test_callback_query_allowed_user_dispatches(client, replies, monkeypatch):

@@ -45,7 +45,7 @@ _rt = _tt.runtime()
 _TELEGRAM_API = "https://api.telegram.org"
 
 # Command -> allowed action mapping (strict allow-list, mirrors backend)
-ALLOWED_COMMANDS = {"/devices", "/status", "/lock", "/unlock", "/schedule", "/clear_schedule", "/start", "/menu", "/location", "/start_live_location", "/stop_live_location", "/usage", "/help"}
+ALLOWED_COMMANDS = {"/devices", "/status", "/lock", "/unlock", "/schedule", "/clear_schedule", "/start", "/menu", "/location", "/usage", "/help"}
 
 DAY_TO_DOW = {
     "sun": 0, "sunday": 0,
@@ -285,8 +285,6 @@ _MENU_KB = {
         [{"text": "Lock all", "callback_data": "/lock"}],
         [{"text": "Unlock all", "callback_data": "/unlock"}],
         [{"text": "Location", "callback_data": "/location"}],
-        [{"text": "Start live location", "callback_data": "/start_live_location"}],
-        [{"text": "Stop live location", "callback_data": "/stop_live_location"}],
         [{"text": "Usage", "callback_data": "/usage"}],
     ]
 }
@@ -302,7 +300,6 @@ async def _send_menu_async(chat_id: int) -> None:
             "• Devices / Status — LIVE 🟢 Online / 🔴 Offline (last seen Xm ago) badge (3-min window; never just 'registered').\n"
             "• Lock all / Unlock all — every device.\n"
             "• Location — last known coords + Maps link; if none, queues a one-shot fetch.\n"
-            "• Start/Stop live location — starts/stops the foreground location service (posts ~30s).\n"
             "• Usage — today's top-5 apps; if none, queues a one-shot fetch.\n\n"
             "/location and /usage auto-queue a fetch when no fresh report exists.",
             "reply_markup": _MENU_KB,
@@ -594,22 +591,6 @@ def _handle_command(chat_id: int, text: str) -> None:
             except Exception as exc:
                 _send_message(chat_id, f"Failed to fetch location: {exc}")
 
-        elif cmd == "/start_live_location":
-            query = parts[1] if len(parts) > 1 else None
-            did = _resolve_device(query)
-            if did is None:
-                _send_message(chat_id, "Device not found.")
-                return
-            _queue(did, "START_LIVE_LOCATION", chat_id)
-
-        elif cmd == "/stop_live_location":
-            query = parts[1] if len(parts) > 1 else None
-            did = _resolve_device(query)
-            if did is None:
-                _send_message(chat_id, "Device not found.")
-                return
-            _queue(did, "STOP_LIVE_LOCATION", chat_id)
-
         elif cmd == "/usage":
             query = parts[1] if len(parts) > 1 else None
             did = _resolve_device(query)
@@ -645,7 +626,7 @@ def _handle_command(chat_id: int, text: str) -> None:
                 chat_id,
                 "Commands: /devices /status /lock <device|all> /unlock <device|all> "
                 "/schedule <day> <HH:MM> /clear_schedule <device> /location [device] "
-                "/start_live_location [device] /stop_live_location [device] /usage [device]\n"
+                "/usage [device]\n"
                 "Devices/Status show a live 🟢/🔴 badge (3-min window). "
                 "/location and /usage auto-queue a fetch when no fresh report exists.\n"
                 "Or tap /menu for buttons.",
