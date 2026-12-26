@@ -420,6 +420,24 @@ def list_devices(_admin: dict = Depends(admin_dep)):
     return [DeviceOut(**dict(r)) for r in rows]
 
 
+@app.get("/admin/devices/{device_id}", response_model=DeviceOut)
+def get_device(device_id: str, _admin: dict = Depends(admin_dep)):
+    """Bugfix (PR #17): single-device detail endpoint. The dashboard header card
+    and tooling previously had no direct GET for one device; this returns the
+    same DeviceOut shape as the fleet list (or 404 if unknown)."""
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT device_id, device_name, android_version, model, last_seen, status, live_location_active FROM devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+    return DeviceOut(**dict(row))
+
+
 # --------------------------------------------------------------------------- #
 # Device-scoped endpoints (device JWT from /auth/register)
 # --------------------------------------------------------------------------- #
@@ -514,15 +532,29 @@ async def revoke_device(device_id: str, _admin: dict = Depends(admin_dep)):
 
 @app.post("/admin/devices/{device_id}/approve", status_code=200)
 async def approve_device(device_id: str, _admin: dict = Depends(admin_dep)):
-    """Approve/enable a device: clear revoked, set approved, bump token_version
-    (so pre-revocation tokens stay permanently invalid), write audit."""
+    """Approve/enable a device: set approved (clear revoke), write audit.
+
+    Bugfix (PR #17): do NOT bump token_version on the *initial* approval of a
+    freshly registered device. The registration token is minted with
+    token_version=0; bumping here to 1 invalidated that brand-new token and
+    returned 403/4403 on the very next /device/commands poll. Only bump when
+    re-approving a device that has already been revoked/re-versioned (so
+    pre-revocation tokens stay permanently invalid).
+    """
     db = get_db()
     try:
-        row = db.execute("SELECT device_id, token_version FROM devices WHERE device_id = ?",
+        row = db.execute("SELECT device_id, token_version, status, revoked_at FROM devices WHERE device_id = ?",
                          (device_id,)).fetchone()
         if row is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
-        new_version = int(row["token_version"]) + 1
+        was_revoked = row["status"] == "revoked" or row["revoked_at"] is not None
+        tv = int(row["token_version"])
+        # Initial approval of a never-revoked, version-0 device: keep token_version
+        # at 0 so the freshly minted registration token (ver 0) remains valid.
+        if not was_revoked and tv == 0:
+            new_version = 0
+        else:
+            new_version = tv + 1
         now = datetime.now(timezone.utc).isoformat()
         db.execute(
             "UPDATE devices SET status='approved', revoked_at=NULL, approved_at=?, token_version=? WHERE device_id=?",
@@ -1206,13 +1238,23 @@ def admin_device_locations(device_id: str,
 @app.get("/admin/devices/{device_id}/usage")
 def admin_usage(device_id: str, _admin: dict = Depends(admin_dep)):
     db = get_db()
-    row = db.execute(
-        "SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='usage'",
-        (device_id,),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "no usage reported yet")
-    return {"device_id": device_id, "updated_at": row["updated_at"], **json.loads(row["payload"])}
+    try:
+        row = db.execute(
+            "SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='usage'",
+            (device_id,),
+        ).fetchone()
+        # Bugfix (PR #17): a freshly enrolled device has no usage report yet.
+        # Return 200 with an empty apps list instead of 404 so the dashboard
+        # header/tab renders cleanly with zero 404 toasts.
+        if row is None:
+            return {"device_id": device_id, "updated_at": None, "apps": []}
+        payload = json.loads(row["payload"])
+        if not isinstance(payload, dict):
+            payload = {"apps": []}
+        payload.setdefault("apps", [])
+        return {"device_id": device_id, "updated_at": row["updated_at"], **payload}
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------------------------

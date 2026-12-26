@@ -90,6 +90,10 @@ class SyncForegroundService : Service() {
                 ensureForeground()
                 shouldRun = true
                 attempt = 0
+                // Bugfix (PR #17): re-register/rebind must tear down any existing
+                // socket so the freshly saved device token (SharedPreferences) is
+                // used instead of keeping a stale WS open with the old token.
+                closeSocket()
                 startPollLoop()
                 // Pull once immediately so queued commands from before the WS
                 // (or during a drop) are picked up right away.
