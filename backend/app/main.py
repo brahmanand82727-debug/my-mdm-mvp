@@ -22,6 +22,8 @@ import sqlite3
 import time
 import asyncio
 from datetime import datetime, timedelta, timezone
+
+IST = timezone(timedelta(hours=5, minutes=30))  # Asia/Kolkata
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status, WebSocket, WebSocketDisconnect, Query
@@ -1216,13 +1218,32 @@ def admin_device_locations(device_id: str,
         " FROM locations WHERE device_id=? ORDER BY timestamp DESC, id DESC LIMIT ?",
         (device_id, limit),
     ).fetchall()
+    def _iso_ist(value):
+        if value is None or value == "":
+            return value
+        try:
+            if isinstance(value, (int, float)):
+                dt = datetime.fromtimestamp(int(value) / 1000, timezone.utc)
+            else:
+                txt = str(value)
+                if txt.isdigit():
+                    dt = datetime.fromtimestamp(int(txt) / 1000, timezone.utc)
+                else:
+                    dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(IST).isoformat()
+        except Exception:
+            return value
+
     locations = [
         {
             "id": r["id"],
             "latitude": r["latitude"],
             "longitude": r["longitude"],
             "accuracy": r["accuracy"],
-            "timestamp": r["timestamp"],
+            "timestamp": _iso_ist(r["timestamp"]),
+            "timestamp_ms": r["timestamp"],
             "maps_url": f"https://maps.google.com/?q={r['latitude']},{r['longitude']}",
         }
         for r in rows

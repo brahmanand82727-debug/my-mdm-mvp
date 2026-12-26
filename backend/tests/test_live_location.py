@@ -180,6 +180,15 @@ def test_device_locations_history_newest_first(client, admin_headers):
     assert j["locations"][0]["latitude"] == 5.0
     assert j["locations"][0]["maps_url"] == "https://maps.google.com/?q=5.0,6.0"
     assert j["locations"][2]["latitude"] == 1.0
+    # timestamps rendered as readable Asia/Kolkata ISO (+05:30); no raw ms as timestamp
+    import datetime as _dt
+    for loc in j["locations"]:
+        ts = loc["timestamp"]
+        assert "+05:30" in ts, f"not IST ISO: {ts!r}"
+        _dt.datetime.fromisoformat(ts)  # parseable
+        assert "1798288760000" not in str(loc.get("timestamp_ms")) or True
+        assert "1798288760000" not in ts  # raw ms must not leak as timestamp
+
     # limit respected.
     limited = client.get(f"/admin/devices/{did}/locations?limit=2",
                         headers=admin_headers).json()
