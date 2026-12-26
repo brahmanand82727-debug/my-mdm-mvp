@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import com.example.mdm.admin.CommandRunner
+import com.example.mdm.sync.SyncEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,6 +52,30 @@ class SyncForegroundService : Service() {
     private var shouldRun = false
     private var attempt = 0
 
+    /**
+     * Short-interval polling fallback (independent of the WebSocket): every
+     * [POLL_FALLBACK_SEC] seconds, pull and execute any queued commands via
+     * [SyncEngine] so commands are NOT left stuck in 'queued' when the WS is
+     * down/disconnected. Runs always (WS is only the instant path).
+     */
+    private var pollJob: kotlinx.coroutines.Job? = null
+    private suspend fun pollLoop() {
+        while (shouldRun) {
+            try {
+                val summary = SyncEngine.syncOnce(applicationContext)
+                Log.d(tag, "poll fallback: $summary")
+            } catch (e: Exception) {
+                Log.w(tag, "poll fallback error: ${e.message}")
+            }
+            kotlinx.coroutines.delay(POLL_FALLBACK_SEC * 1000L)
+        }
+    }
+
+    private fun startPollLoop() {
+        pollJob?.cancel()
+        pollJob = scope.launch { pollLoop() }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -65,6 +90,13 @@ class SyncForegroundService : Service() {
                 ensureForeground()
                 shouldRun = true
                 attempt = 0
+                startPollLoop()
+                // Pull once immediately so queued commands from before the WS
+                // (or during a drop) are picked up right away.
+                scope.launch {
+                    runCatching { SyncEngine.syncOnce(applicationContext) }
+                        .onFailure { Log.w(tag, "immediate sync failed: ${it.message}") }
+                }
                 connect()
             }
         }
@@ -123,6 +155,11 @@ class SyncForegroundService : Service() {
                 isConnected = true
                 Log.i(tag, "WS open: $url")
                 broadcastStatus("WS connected")
+                // Catch up on anything queued while the socket was down.
+                scope.launch {
+                    runCatching { SyncEngine.syncOnce(applicationContext) }
+                        .onFailure { Log.w(tag, "sync-on-open failed: ${it.message}") }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -232,6 +269,7 @@ class SyncForegroundService : Service() {
 
     override fun onDestroy() {
         shouldRun = false
+        pollJob?.cancel()
         closeSocket()
         stopForegroundCompat()
         super.onDestroy()
@@ -241,6 +279,8 @@ class SyncForegroundService : Service() {
         private const val TAG = "SyncForegroundService"
         private const val CHANNEL = "mdm_sync_ws"
         private const val NOTIF_ID = 1002
+        /** Short-interval polling fallback so queued commands are never stuck. */
+        private const val POLL_FALLBACK_SEC = 5L
 
         const val ACTION_START = "com.example.mdm.action.WS_SYNC_START"
         const val ACTION_STOP = "com.example.mdm.action.WS_SYNC_STOP"

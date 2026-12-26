@@ -145,3 +145,13 @@ def test_dashboard_has_live_location_controls(client, admin_headers):
                       headers=admin_headers).status_code == 202
     assert client.get(f"/admin/devices/{did}/live-location",
                      headers=admin_headers).status_code == 200
+
+
+def test_dashboard_ui_polish_tokens():
+    css = (ROOT / "backend" / "static" / "dashboard" / "styles.css").read_text()
+    js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text()
+    # Wider layout + grouped action rows + dark dropdown + readable live column.
+    for needle in ("max-width: 1400px", "actions-grid", "actions-row", "gap: 8px",
+                   "btn-success", "btn-stop", "btn-info", "select.sel", "#1e293b",
+                   "badge.live", "badge.idle", "map-link", "Open Map"):
+        assert needle in css or needle in js, f"UI polish missing: {needle}"

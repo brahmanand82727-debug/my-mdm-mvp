@@ -293,14 +293,19 @@ function attachControls(row, d) {
   const cell = el("td", "actions");
   const id = d.device_id;
 
-  const lock = el("button", "btn", "Lock");
-  const unlock = el("button", "btn", "Unlock");
-  const approve = el("button", "btn", "Approve");
-  const revoke = el("button", "btn danger", "Revoke");
-  const locationBtn = el("button", "btn", "Location");
-  const usageBtn = el("button", "btn", "Usage");
-  const startLiveBtn = el("button", "btn", "Start Live");
-  const stopLiveBtn = el("button", "btn danger", "Stop Live");
+  // Grouped action buttons: Row 1 = controls, Row 2 = live location + lifecycle.
+  const grid = el("div", "actions-grid");
+  const row1 = el("div", "actions-row");
+  const row2 = el("div", "actions-row");
+
+  const lock = el("button", "btn btn-warn", "Lock");
+  const unlock = el("button", "btn btn-warn", "Unlock");
+  const approve = el("button", "btn btn-primary", "Approve");
+  const revoke = el("button", "btn btn-revoke", "Revoke");
+  const locationBtn = el("button", "btn btn-info", "Location");
+  const usageBtn = el("button", "btn btn-info", "Usage");
+  const startLiveBtn = el("button", "btn btn-success", "Start Live");
+  const stopLiveBtn = el("button", "btn btn-stop", "Stop Live");
   const intervalSel = el("select", "sel");
   ["5", "10", "20", "60"].forEach((v) => {
     const o = el("option", "", v + "s");
@@ -308,6 +313,18 @@ function attachControls(row, d) {
     if (v === "10") o.selected = true;
     intervalSel.appendChild(o);
   });
+
+  row1.appendChild(lock);
+  row1.appendChild(unlock);
+  row1.appendChild(locationBtn);
+  row1.appendChild(usageBtn);
+  row2.appendChild(intervalSel);
+  row2.appendChild(startLiveBtn);
+  row2.appendChild(stopLiveBtn);
+  row2.appendChild(revoke);
+  grid.appendChild(row1);
+  grid.appendChild(row2);
+  cell.appendChild(grid);
 
   const isRevoked = d.status === "revoked";
   const isPending = d.status === "pending";
@@ -415,15 +432,6 @@ function attachControls(row, d) {
     );
   });
 
-  cell.appendChild(lock);
-  cell.appendChild(unlock);
-  cell.appendChild(approve);
-  cell.appendChild(locationBtn);
-  cell.appendChild(intervalSel);
-  cell.appendChild(startLiveBtn);
-  cell.appendChild(stopLiveBtn);
-  cell.appendChild(usageBtn);
-  cell.appendChild(revoke);
   return cell;
 }
 
@@ -459,23 +467,25 @@ async function renderDevices(devices) {
       d.last_seen || "-",
     ];
     cells.forEach((c) => tr.appendChild(el("td", "", c)));
-    // Live Location column: LIVE badge + latest maps link + timestamp.
+    // Live Location column: readable LIVE/IDLE pill + bright map link + timestamp.
     const liveCell = el("td", "liveloc");
-    if (d.live_location_active) {
-      liveCell.appendChild(el("span", "badge live", "LIVE"));
-    } else {
-      liveCell.appendChild(el("span", "muted", "idle"));
-    }
+    const liveLoc = el("div", "live-loc");
+    const badge = el("span", "badge " + (d.live_location_active ? "live" : "idle"),
+      d.live_location_active ? "LIVE" : "IDLE");
+    liveLoc.appendChild(badge);
     const loc = await fetchLiveLocation(d.device_id).catch(() => null);
     if (loc && mapsLink(loc)) {
-      const a = el("a", "", "map");
+      const a = el("a", "map-link", "Open Map ↗️");
       a.href = mapsLink(loc);
       a.target = "_blank";
       a.rel = "noopener";
-      liveCell.appendChild(document.createTextNode(" "));
-      liveCell.appendChild(a);
-      liveCell.appendChild(el("span", "muted", " " + (loc.updated_at || "").replace("T", " ").slice(0, 19)));
+      liveLoc.appendChild(a);
+      const ts = el("span", "ts", (loc.updated_at || "").replace("T", " ").slice(0, 19));
+      liveLoc.appendChild(ts);
+    } else {
+      liveLoc.appendChild(el("span", "ts", "no location yet"));
     }
+    liveCell.appendChild(liveLoc);
     tr.appendChild(liveCell);
     tr.appendChild(attachControls(tr, d));
     tbody.appendChild(tr);
