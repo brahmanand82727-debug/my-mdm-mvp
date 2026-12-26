@@ -90,6 +90,10 @@ class LocationService : Service() {
 
     private fun postOnce() {
         if (!running) return
+        // Hand the network POST to a BACKGROUND executor: doing a blocking
+        // HttpURLConnection on the main thread (as before) stalled the main
+        // looper, so on a slow/unreachable socket the request threw with a
+        // null message ("post failed: null") and never reached the server.
         val loc = currentLocation()
         if (loc == null) {
             Log.w(TAG, "no location available; skipping this tick")
@@ -100,8 +104,12 @@ class LocationService : Service() {
             .put("lng", loc.longitude)
             .put("accuracy", if (loc.hasAccuracy()) loc.accuracy else 0.0)
             .put("timestamp", loc.time.toString())
-        runCatching { postLocation(payload) }
-            .onFailure { Log.w(TAG, "post failed: ${it.message}") }
+        executor.execute {
+            runCatching { postLocation(payload) }
+                .onFailure { e ->
+                    Log.e(TAG, "post failed", e)
+                }
+        }
     }
 
     private fun currentLocation(): Location? {
