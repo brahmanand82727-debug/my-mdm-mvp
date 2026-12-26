@@ -1068,10 +1068,29 @@ def _upsert_device_data(device_id: str, kind: str, payload: dict) -> None:
 @app.post("/device/location", status_code=200)
 def upload_location(req: LocationPayload, _device: dict = Depends(device_dep)):
     _upsert_device_data(_device["sub"], "location", req.model_dump())
+    # Append to the durable per-device location history (for the dashboard's
+    # /locations endpoint and track record).
+    _record_location_history(_device["sub"], req.model_dump())
     # While live-location is active for this device, forward each new report to
     # the configured Telegram admin chat (Google Maps link + timestamp).
     _maybe_push_live_location_to_telegram(_device["sub"], req.model_dump())
     return {"ok": True}
+
+
+def _record_location_history(device_id: str, loc: dict) -> None:
+    """Insert one location report into the per-device history table."""
+    try:
+        db = get_db()
+        ts = loc.get("timestamp") or datetime.now(timezone.utc).isoformat()
+        db.execute(
+            "INSERT INTO locations (device_id, latitude, longitude, accuracy, timestamp, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (device_id, float(loc["lat"]), float(loc["lng"]),
+             loc.get("accuracy"), ts, datetime.now(timezone.utc).isoformat()),
+        )
+        db.commit()
+    except Exception as exc:  # never break the upload
+        logging.getLogger("mdm").warning("location history insert failed: %s", exc)
 
 
 def _maybe_push_live_location_to_telegram(device_id: str, loc: dict) -> None:
@@ -1142,6 +1161,46 @@ def admin_location(device_id: str, _admin: dict = Depends(admin_dep)):
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no location reported yet")
     return {"device_id": device_id, "updated_at": row["updated_at"], **json.loads(row["payload"])}
+
+
+@app.get("/admin/devices/{device_id}/locations")
+def admin_device_locations(device_id: str,
+                           limit: int = Query(default=50, ge=1, le=500),
+                           _admin: dict = Depends(admin_dep)):
+    """Per-device location history: live flag, pings in the last hour,
+    and the newest-first list of recorded pings (with maps_url)."""
+    db = get_db()
+    dev = db.execute("SELECT live_location_active FROM devices WHERE device_id=?",
+                     (device_id,)).fetchone()
+    if dev is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    pings_last_hour = db.execute(
+        "SELECT COUNT(*) FROM locations WHERE device_id=? AND created_at >= ?",
+        (device_id, cutoff),
+    ).fetchone()[0]
+    rows = db.execute(
+        "SELECT id, latitude, longitude, accuracy, timestamp, created_at"
+        " FROM locations WHERE device_id=? ORDER BY timestamp DESC, id DESC LIMIT ?",
+        (device_id, limit),
+    ).fetchall()
+    locations = [
+        {
+            "id": r["id"],
+            "latitude": r["latitude"],
+            "longitude": r["longitude"],
+            "accuracy": r["accuracy"],
+            "timestamp": r["timestamp"],
+            "maps_url": f"https://maps.google.com/?q={r['latitude']},{r['longitude']}",
+        }
+        for r in rows
+    ]
+    return {
+        "device_id": device_id,
+        "live_location_active": bool(dev[0]),
+        "pings_last_hour": int(pings_last_hour),
+        "locations": locations,
+    }
 
 
 @app.get("/admin/devices/{device_id}/usage")

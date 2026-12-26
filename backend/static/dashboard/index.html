@@ -8,47 +8,124 @@
 </head>
 <body>
   <header class="topbar">
-    <h1>MDM Parent Dashboard</h1>
+    <div class="brand">
+      <span class="logo" aria-hidden="true">●</span>
+      <h1>MDM Parent Dashboard</h1>
+    </div>
     <div id="auth-section" class="auth-section">
       <form id="login-form" autocomplete="on">
         <label for="password">Admin password</label>
         <input id="password" type="password" autocomplete="current-password" required />
-        <button type="submit">Log in</button>
+        <button type="submit" class="pill">Log in</button>
       </form>
       <p id="login-msg" class="msg" role="status"></p>
-      <button id="logout-btn" type="button" class="hidden">Log out</button>
+      <button id="logout-btn" type="button" class="pill ghost hidden">Log out</button>
     </div>
   </header>
 
   <main id="app" class="hidden">
-    <section id="overview" class="card">
-      <h2>Overview</h2>
-      <div id="overview-data" class="grid"></div>
+    <!-- ============ View 1: Family Fleet Overview ============ -->
+    <section id="view-fleet" class="view">
+      <div id="fleet-kpis" class="kpi-strip" aria-label="Fleet KPIs"></div>
+
+      <div class="toolbar">
+        <input id="device-search" type="search" placeholder="Search by name, model or ID…" aria-label="Search devices" />
+        <div id="filter-pills" class="filter-pills" role="tablist" aria-label="Device filters">
+          <button class="pill filter active" data-filter="all" role="tab">All</button>
+          <button class="pill filter" data-filter="online" role="tab">Online</button>
+          <button class="pill filter" data-filter="offline" role="tab">Offline</button>
+          <button class="pill filter" data-filter="live" role="tab">Live</button>
+        </div>
+      </div>
+
+      <div id="device-grid" class="device-grid" aria-label="Device cards"></div>
+
+      <div class="bento-row">
+        <section class="card bento">
+          <h2>System Health</h2>
+          <div id="health-data" class="grid"></div>
+        </section>
+        <section class="card bento">
+          <div class="card-head">
+            <h2>Verified Backups</h2>
+            <button id="backup-create-btn" type="button" class="pill">Create backup</button>
+          </div>
+          <p id="backup-msg" class="msg" role="status"></p>
+          <div id="backups-data" class="grid"></div>
+        </section>
+      </div>
     </section>
 
-    <section id="devices" class="card">
-      <h2>Devices</h2>
-      <div id="devices-data"></div>
+    <!-- ============ View 2: Dedicated Per-Device Dashboard ============ -->
+    <section id="view-device" class="view hidden">
+      <button id="back-btn" type="button" class="pill ghost">← All Devices</button>
+      <div id="device-header" class="device-header"></div>
+
+      <div id="tab-bar" class="tab-bar" role="tablist" aria-label="Device modules">
+        <button class="pill tab active" data-tab="live" role="tab">📍 Live Location</button>
+        <button class="pill tab" data-tab="usage" role="tab">📊 App Usage</button>
+        <button class="pill tab" data-tab="audit" role="tab">📋 Audit &amp; Commands</button>
+        <span class="tab-sep" aria-hidden="true"></span>
+        <button class="pill tab module-slot" data-tab="camera" role="tab">📷 Camera <span class="soon">Module Ready</span></button>
+        <button class="pill tab module-slot" data-tab="audio" role="tab">🎙 Audio <span class="soon">Module Ready</span></button>
+        <button class="pill tab module-slot" data-tab="video" role="tab">🎥 Video <span class="soon">Module Ready</span></button>
+        <button class="pill tab module-slot" data-tab="calls" role="tab">📞 Calls <span class="soon">Module Ready</span></button>
+      </div>
+
+      <div id="tab-live" class="tab-panel">
+        <div class="card controls-bar">
+          <div class="control-group">
+            <label for="interval-sel">Interval</label>
+            <select id="interval-sel" class="sel">
+              <option value="5">5s</option>
+              <option value="10" selected>10s</option>
+              <option value="20">20s</option>
+              <option value="60">60s</option>
+            </select>
+          </div>
+          <button id="start-live" type="button" class="pill success">Start Live Location</button>
+          <button id="stop-live" type="button" class="pill danger">Stop Live Location</button>
+          <button id="fetch-once" type="button" class="pill info">Fetch Once</button>
+          <div class="status-group">
+            <span id="live-badge" class="badge idle">IDLE</span>
+            <span id="pings-counter" class="pill ghost">Pings (Last 1 Hr): —</span>
+          </div>
+        </div>
+        <div id="live-track-wrap" class="card">
+          <h2>Location Track Record</h2>
+          <div id="live-track" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div id="tab-usage" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>App Usage</h2>
+            <button id="usage-refresh" type="button" class="pill info">Refresh Usage</button>
+          </div>
+          <div id="usage-data"></div>
+        </div>
+      </div>
+
+      <div id="tab-audit" class="tab-panel hidden">
+        <div class="card">
+          <h2>Device Audit &amp; Commands</h2>
+          <div id="audit-data" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <!-- Module placeholders: camera / audio / video / calls -->
+      <div id="tab-module" class="tab-panel hidden">
+        <div class="card module-placeholder">
+          <div id="module-icon" class="module-icon">📷</div>
+          <h2 id="module-title">Module</h2>
+          <p id="module-desc" class="hint"></p>
+          <p class="pill ghost soon-badge">Module Ready — coming soon</p>
+        </div>
+      </div>
     </section>
 
-    <section id="audit" class="card">
-      <h2>Audit log (newest first)</h2>
-      <div id="audit-data"></div>
-    </section>
-
-    <section id="health" class="card">
-      <h2>System health</h2>
-      <div id="health-data" class="grid"></div>
-    </section>
-
-    <section id="backups" class="card">
-      <h2>Backups</h2>
-      <p class="hint">On-demand verified SQLite backups. Create one, then refresh to see it in the list.</p>
-      <button id="backup-create-btn" type="button" class="btn">Create verified backup</button>
-      <p id="backup-msg" class="msg" role="status"></p>
-      <div id="backups-data"></div>
-    </section>
-  <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+    <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
   </main>
 
   <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -56,8 +133,8 @@
       <h2 id="modal-title">Confirm</h2>
       <div id="modal-body"></div>
       <div class="modal-actions">
-        <button id="modal-cancel" type="button">Cancel</button>
-        <button id="modal-confirm" type="button" class="danger">Confirm</button>
+        <button id="modal-cancel" type="button" class="pill ghost">Cancel</button>
+        <button id="modal-confirm" type="button" class="pill danger">Confirm</button>
       </div>
     </div>
   </div>

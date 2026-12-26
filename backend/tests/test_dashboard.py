@@ -240,3 +240,23 @@ def test_10_system_health_schema_matches_appjs(client, monkeypatch):
     js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text()
     assert "stuck_processing_count" in js
     assert "telegram.stuck_processing," not in js  # the buggy read must be gone
+
+
+def test_09_apple_bento_dashboard_static_tokens():
+    """PR #16: Apple Clean Bento modular dashboard static structure."""
+    js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text()
+    css = (ROOT / "backend" / "static" / "dashboard" / "styles.css").read_text()
+    html = (ROOT / "backend" / "static" / "dashboard" / "index.html").read_text()
+    # Bento/light theme + modular tabs + module slots + live track + usage bars.
+    for token in ("kpi-strip", "device-card", "tab-bar", "module-placeholder",
+                  "usage-row", "live-track", "pings-counter", "controls-bar"):
+        assert token in js or token in css or token in html, token
+    for token in ("tab-live", "tab-usage", "tab-audit", "camera", "audio", "video", "calls"):
+        assert token in html, token
+    # Apple clean canvas + card styling present.
+    assert "#f5f5f7" in css and "#ffffff" in css
+    assert "border-radius: var(--radius)" in css
+    # No HTML sinks or inline handlers introduced.
+    for sink in ("innerhtml", "outerhtml", "document.write"):
+        assert sink not in js.lower() and sink not in html.lower(), sink
+    assert "onclick=" not in js.lower() and "onclick=" not in html.lower()
