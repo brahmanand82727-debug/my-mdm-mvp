@@ -245,15 +245,26 @@ function confirmNode(deviceName, deviceId, lines, warning) {
 }
 
 // --- per-device actions ---
-async function runCommand(deviceId, command, label) {
+async function runCommand(deviceId, command, label, params) {
   showStatus(label + " sent to " + deviceId + "...", "ok");
   try {
-    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/commands", { command });
+    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/commands", params ? { command, params } : { command });
     showStatus(label + " queued on " + deviceId + ".", "ok");
     await refreshViews();
   } catch (e) {
     showStatus(e.message, "err");
   }
+}
+
+// Live-location helpers.
+async function fetchLiveLocation(deviceId) {
+  try { return await apiGet("/admin/devices/" + encodeURIComponent(deviceId) + "/location"); }
+  catch (e) { return null; }
+}
+
+function mapsLink(loc) {
+  if (!loc || loc.lat === undefined || loc.lng === undefined) return null;
+  return "https://maps.google.com/?q=" + loc.lat + "," + loc.lng;
 }
 
 async function revokeDevice(deviceName, deviceId) {
@@ -286,6 +297,17 @@ function attachControls(row, d) {
   const unlock = el("button", "btn", "Unlock");
   const approve = el("button", "btn", "Approve");
   const revoke = el("button", "btn danger", "Revoke");
+  const locationBtn = el("button", "btn", "Location");
+  const usageBtn = el("button", "btn", "Usage");
+  const startLiveBtn = el("button", "btn", "Start Live");
+  const stopLiveBtn = el("button", "btn danger", "Stop Live");
+  const intervalSel = el("select", "sel");
+  ["5", "10", "20", "60"].forEach((v) => {
+    const o = el("option", "", v + "s");
+    o.value = v;
+    if (v === "10") o.selected = true;
+    intervalSel.appendChild(o);
+  });
 
   const isRevoked = d.status === "revoked";
   const isPending = d.status === "pending";
@@ -295,7 +317,8 @@ function attachControls(row, d) {
   let busy = false;
   function setBusy(b) {
     busy = b;
-    [lock, unlock, approve, revoke].forEach((btn) => { btn.disabled = b; });
+    [lock, unlock, approve, revoke, locationBtn, usageBtn, startLiveBtn, stopLiveBtn]
+      .forEach((btn) => { btn.disabled = b; });
   }
 
   // Open a confirmation modal; buttons stay disabled from click through the request.
@@ -340,6 +363,44 @@ function attachControls(row, d) {
     );
   });
 
+  locationBtn.addEventListener("click", () => {
+    if (busy) return;
+    ask("Confirm Location",
+      confirmNode(d.device_name, id, ["This will collect and upload the device's current location."], null),
+      async () => { await runCommand(id, "LOCATION", "Location"); },
+      "Get location"
+    );
+  });
+
+  usageBtn.addEventListener("click", () => {
+    if (busy) return;
+    ask("Confirm Usage",
+      confirmNode(d.device_name, id, ["This will collect and upload the device's app usage report."], null),
+      async () => { await runCommand(id, "REPORT_USAGE", "Usage"); },
+      "Get usage"
+    );
+  });
+
+  startLiveBtn.addEventListener("click", () => {
+    if (busy) return;
+    const iv = intervalSel.value;
+    ask("Confirm Start Live Location",
+      confirmNode(d.device_name, id,
+        ["This will start live location streaming at " + iv + " interval."], null),
+      async () => { await runCommand(id, "START_LIVE_LOCATION", "Start Live", { interval_sec: parseInt(iv, 10) }); },
+      "Start live"
+    );
+  });
+
+  stopLiveBtn.addEventListener("click", () => {
+    if (busy) return;
+    ask("Confirm Stop Live Location",
+      confirmNode(d.device_name, id, ["This will stop live location streaming on the device."], null),
+      async () => { await runCommand(id, "STOP_LIVE_LOCATION", "Stop Live"); },
+      "Stop live"
+    );
+  });
+
   revoke.addEventListener("click", () => {
     if (busy) return;
     ask(
@@ -357,6 +418,11 @@ function attachControls(row, d) {
   cell.appendChild(lock);
   cell.appendChild(unlock);
   cell.appendChild(approve);
+  cell.appendChild(locationBtn);
+  cell.appendChild(intervalSel);
+  cell.appendChild(startLiveBtn);
+  cell.appendChild(stopLiveBtn);
+  cell.appendChild(usageBtn);
   cell.appendChild(revoke);
   return cell;
 }
@@ -372,7 +438,7 @@ async function renderDevices(devices) {
   const table = document.createElement("table");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  ["Device", "Model", "Status", "Online", "Battery", "Charging", "Network", "Last seen", "Actions"]
+  ["Device", "Model", "Status", "Online", "Battery", "Charging", "Network", "Last seen", "Live Location", "Actions"]
     .forEach((t) => hr.appendChild(el("th", "", t)));
   thead.appendChild(hr);
   table.appendChild(thead);
@@ -393,6 +459,24 @@ async function renderDevices(devices) {
       d.last_seen || "-",
     ];
     cells.forEach((c) => tr.appendChild(el("td", "", c)));
+    // Live Location column: LIVE badge + latest maps link + timestamp.
+    const liveCell = el("td", "liveloc");
+    if (d.live_location_active) {
+      liveCell.appendChild(el("span", "badge live", "LIVE"));
+    } else {
+      liveCell.appendChild(el("span", "muted", "idle"));
+    }
+    const loc = await fetchLiveLocation(d.device_id).catch(() => null);
+    if (loc && mapsLink(loc)) {
+      const a = el("a", "", "map");
+      a.href = mapsLink(loc);
+      a.target = "_blank";
+      a.rel = "noopener";
+      liveCell.appendChild(document.createTextNode(" "));
+      liveCell.appendChild(a);
+      liveCell.appendChild(el("span", "muted", " " + (loc.updated_at || "").replace("T", " ").slice(0, 19)));
+    }
+    tr.appendChild(liveCell);
     tr.appendChild(attachControls(tr, d));
     tbody.appendChild(tr);
   }

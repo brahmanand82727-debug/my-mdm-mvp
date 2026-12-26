@@ -161,9 +161,18 @@ class SyncForegroundService : Service() {
                 val commandId = val_.optString("command_id")
                 val command = val_.optString("command")
                 if (commandId.isBlank() || command.isBlank()) return
+                val args = mutableMapOf<String, String>()
+                val p = val_.optJSONObject("params")
+                if (p != null) {
+                    val keys = p.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        args[k] = p.opt(k).toString()
+                    }
+                }
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
-                        runCatching { CommandRunner.run(this@SyncForegroundService, command) }
+                        runCatching { CommandRunner.run(this@SyncForegroundService, command, args) }
                     }.getOrElse { CommandRunner.CommandResult.Failure(command, it.message ?: "exec error") }
                     // Report result back to the backend (poll fallback / audit).
                     reportResult(commandId, result)
