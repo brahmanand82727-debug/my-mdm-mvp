@@ -36,7 +36,13 @@ class LocationService : Service() {
         const val ACTION_STOP = "com.example.mdm.action.LOCATION_STOP"
         private const val CHANNEL_ID = "mdm_location"
         private const val NOTIF_ID = 1001
-        private const val PERIOD_MS = 30_000L
+        private const val PERIOD_MS_DEFAULT = 30_000L
+
+        /** Effective posting period from the persisted interval (clamped 5..60s). */
+        private fun periodMs(context: Context): Long {
+            val sec = LiveLocationPrefs.interval(context).coerceIn(5, 60)
+            return (sec * 1000L).coerceAtMost(PERIOD_MS_DEFAULT * 2) // sanity cap
+        }
 
         fun start(context: Context) {
             val i = Intent(context, LocationService::class.java).setAction(ACTION_START)
@@ -70,12 +76,13 @@ class LocationService : Service() {
                 running = true
                 postOnce()
                 handler.removeCallbacksAndMessages(null)
+                val period = periodMs(this)
                 loopRunnable = Runnable {
                     if (!running) return@Runnable
                     postOnce()
-                    handler.postDelayed(loopRunnable ?: return@Runnable, PERIOD_MS)
+                    handler.postDelayed(loopRunnable ?: return@Runnable, period)
                 }
-                handler.postDelayed(loopRunnable!!, PERIOD_MS)
+                handler.postDelayed(loopRunnable!!, period)
             }
         }
         return START_STICKY

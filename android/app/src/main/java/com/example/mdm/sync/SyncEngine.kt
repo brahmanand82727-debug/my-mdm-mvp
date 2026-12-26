@@ -23,7 +23,7 @@ object SyncEngine {
         data class Failure(val reason: String) : Result()
     }
 
-    data class PendingCommand(val commandId: String, val command: String)
+    data class PendingCommand(val commandId: String, val command: String, val params: Map<String, String> = emptyMap())
 
     /**
      * Pull /device/commands, execute each, POST results. Returns a summary or
@@ -43,7 +43,7 @@ object SyncEngine {
             if (pending.isNotEmpty()) {
                 sb.append("Synced: ${pending.size} command(s)")
                 for (cmd in pending) {
-                    val res = CommandRunner.run(context, cmd.command)
+                    val res = CommandRunner.run(context, cmd.command, cmd.params)
                     val success = res is CommandRunner.CommandResult.Success
                     reportResult(base, token, cmd.commandId, if (success) "done" else "failed", res.toString())
                     sb.append("\n- ${cmd.command}: ${if (success) "done" else "failed"}")
@@ -114,7 +114,18 @@ object SyncEngine {
             val o = arr.getJSONObject(i)
             val id = o.optString("command_id")
             val cmd = o.optString("command")
-            if (id.isNotEmpty() && cmd.isNotEmpty()) out.add(PendingCommand(id, cmd))
+            if (id.isNotEmpty() && cmd.isNotEmpty()) {
+                val params = mutableMapOf<String, String>()
+                val p = o.optJSONObject("params")
+                if (p != null) {
+                    val keys = p.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        params[k] = p.opt(k).toString()
+                    }
+                }
+                out.add(PendingCommand(id, cmd, params))
+            }
         }
         return out
     }

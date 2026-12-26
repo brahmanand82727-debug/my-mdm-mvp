@@ -12,6 +12,29 @@ import androidx.core.content.ContextCompat
  * ALLOW-LIST: LOCK, UNLOCK, STATUS. Anything else is rejected. Commands arrive
  * only from FCM (signed JSON) or the UI — never from SMS/link content.
  */
+/** Persisted live-location interval (seconds) shared with LocationService. */
+object LiveLocationPrefs {
+    private const val PREFS = "mdm_live_location"
+    private const val KEY_INTERVAL_SEC = "interval_sec"
+    const val DEFAULT_INTERVAL_SEC = 10
+    val ALLOWED = intArrayOf(5, 10, 20, 30, 60)
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun setInterval(context: Context, seconds: Int) {
+        val clamped = seconds.coerceIn(ALLOWED.min(), ALLOWED.max())
+        prefs(context).edit().putInt(KEY_INTERVAL_SEC, clamped).apply()
+    }
+
+    fun interval(context: Context): Int =
+        prefs(context).getInt(KEY_INTERVAL_SEC, DEFAULT_INTERVAL_SEC)
+
+    fun clear(context: Context) {
+        prefs(context).edit().remove(KEY_INTERVAL_SEC).apply()
+    }
+}
+
 object CommandRunner {
 
     private const val TAG = "CommandRunner"
@@ -77,19 +100,24 @@ object CommandRunner {
                 { CommandResult.Failure("REPORT_HEALTH", it.message ?: "health upload failed") },
             )
 
-            // Start the foreground location service (posts periodically to /device/location).
+            // Start the foreground location service with an optional interval_sec
+            // (clamped to 5..60, default 10). Persisted so the service uses it.
             "START_LIVE_LOCATION" -> {
+                val requested = (args["interval_sec"]?.toIntOrNull() ?: LiveLocationPrefs.DEFAULT_INTERVAL_SEC)
+                    .coerceIn(5, 60)
+                LiveLocationPrefs.setInterval(context, requested)
                 val intent = Intent(context, LocationService::class.java)
                     .setAction(LocationService.ACTION_START)
                 runCatching { ContextCompat.startForegroundService(context, intent) }
                     .fold(
-                        { CommandResult.Success("START_LIVE_LOCATION") },
+                        { CommandResult.Success("START_LIVE_LOCATION(interval=${LiveLocationPrefs.interval(context)}s)") },
                         { CommandResult.Failure("START_LIVE_LOCATION", it.message ?: "start failed") },
                     )
             }
 
-            // Stop the foreground location service.
+            // Stop the foreground location service and clear the interval.
             "STOP_LIVE_LOCATION" -> {
+                LiveLocationPrefs.clear(context)
                 val intent = Intent(context, LocationService::class.java)
                     .setAction(LocationService.ACTION_STOP)
                 runCatching { context.startService(intent) }

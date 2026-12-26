@@ -198,6 +198,8 @@ class RegisterResponse(BaseModel):
 
 class CommandRequest(BaseModel):
     command: Literal["LOCK", "UNLOCK", "STATUS", "LOCATION", "START_LIVE_LOCATION", "STOP_LIVE_LOCATION", "REPORT_USAGE", "REPORT_HEALTH"]
+    # Optional per-command parameters, e.g. START_LIVE_LOCATION: {"interval_sec": 10}
+    params: dict | None = None
 
 
 class CommandResponse(BaseModel):
@@ -215,6 +217,7 @@ class DeviceOut(BaseModel):
     model: str | None
     last_seen: str
     status: str
+    live_location_active: bool = False
 
 
 class DeviceHealthReport(BaseModel):
@@ -307,6 +310,28 @@ async def register(
                            status="registered")
 
 
+# Allowed live-location intervals (seconds). Android clamps too; the backend
+# validates here so a bad value is rejected before it ever reaches the device.
+ALLOWED_LOCATION_INTERVALS = (5, 10, 20, 30, 60)
+DEFAULT_LOCATION_INTERVAL_SEC = 10
+
+
+def _normalize_location_interval(req: CommandRequest) -> dict | None:
+    """Return params (with validated interval_sec) for START_LIVE_LOCATION, else None."""
+    if req.command != "START_LIVE_LOCATION":
+        return req.params
+    raw = (req.params or {}).get("interval_sec", DEFAULT_LOCATION_INTERVAL_SEC)
+    try:
+        iv = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            "interval_sec must be an integer")
+    if iv not in ALLOWED_LOCATION_INTERVALS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"interval_sec must be one of {list(ALLOWED_LOCATION_INTERVALS)}")
+    return {"interval_sec": iv}
+
+
 @app.post("/admin/devices/{device_id}/commands", response_model=CommandResponse, status_code=202)
 async def queue_command(device_id: str, req: CommandRequest, _admin: dict = Depends(admin_dep)):
     db = get_db()
@@ -314,13 +339,21 @@ async def queue_command(device_id: str, req: CommandRequest, _admin: dict = Depe
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
 
+    params = _normalize_location_interval(req)
+    params_json = json.dumps(params) if params else None
+
     command_id = secrets.token_hex(8)
     now = datetime.now(timezone.utc).isoformat()
     db.execute(
-        "INSERT INTO commands (command_id, device_id, command, status, created_at)"
-        " VALUES (?, ?, ?, 'queued', ?)",
-        (command_id, device_id, req.command, now),
+        "INSERT INTO commands (command_id, device_id, command, status, created_at, params)"
+        " VALUES (?, ?, ?, 'queued', ?, ?)",
+        (command_id, device_id, req.command, now, params_json),
     )
+    # Track per-device live-location state (enabled on START, disabled on STOP).
+    if req.command == "START_LIVE_LOCATION":
+        db.execute("UPDATE devices SET live_location_active = 1 WHERE device_id = ?", (device_id,))
+    elif req.command == "STOP_LIVE_LOCATION":
+        db.execute("UPDATE devices SET live_location_active = 0 WHERE device_id = ?", (device_id,))
     db.execute(
         "INSERT INTO audit (command_id, device_id, action, actor, created_at)"
         " VALUES (?, ?, ?, ?, ?)",
@@ -329,22 +362,60 @@ async def queue_command(device_id: str, req: CommandRequest, _admin: dict = Depe
     db.commit()
 
     # Instant push over any open device WebSocket (<1s). The DB row stays as the
-    # polling fallback if no socket is connected.
+    # polling fallback if no socket is connected. params are forwarded so the
+    # Android device can read interval_sec (e.g. START_LIVE_LOCATION).
     await _push_to_device(device_id, {
         "type": "command",
         "command_id": command_id,
         "command": req.command,
+        "params": params,
         "created_at": now,
     })
     return CommandResponse(command_id=command_id, device_id=device_id, command=req.command,
                           status="queued", created_at=now)
 
 
+# Convenience admin aliases for the dashboard/Telegram: start/stop live location
+# with an explicit interval (5/10/20/30/60s; default 10 when omitted).
+class LiveLocationStartRequest(BaseModel):
+    interval_sec: int = Field(DEFAULT_LOCATION_INTERVAL_SEC, ge=5, le=60)
+
+
+@app.post("/admin/devices/{device_id}/start-live-location", response_model=CommandResponse, status_code=202)
+async def start_live_location(device_id: str, req: LiveLocationStartRequest,
+                            _admin: dict = Depends(admin_dep)):
+    if req.interval_sec not in ALLOWED_LOCATION_INTERVALS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"interval_sec must be one of {list(ALLOWED_LOCATION_INTERVALS)}")
+    return await queue_command(device_id, CommandRequest(
+        command="START_LIVE_LOCATION", params={"interval_sec": req.interval_sec}), _admin)
+
+
+@app.post("/admin/devices/{device_id}/stop-live-location", response_model=CommandResponse, status_code=202)
+async def stop_live_location(device_id: str, _admin: dict = Depends(admin_dep)):
+    return await queue_command(device_id, CommandRequest(command="STOP_LIVE_LOCATION"), _admin)
+
+
+@app.get("/admin/devices/{device_id}/live-location")
+def admin_live_location_status(device_id: str, _admin: dict = Depends(admin_dep)):
+    db = get_db()
+    row = db.execute("SELECT live_location_active FROM devices WHERE device_id = ?",
+                    (device_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "device not found")
+    loc = None
+    lrow = db.execute("SELECT payload, updated_at FROM device_data WHERE device_id=? AND kind='location'",
+                    (device_id,)).fetchone()
+    if lrow is not None:
+        loc = {"updated_at": lrow["updated_at"], **json.loads(lrow["payload"])}
+    return {"device_id": device_id, "live_location_active": bool(row[0]), "latest_location": loc}
+
+
 @app.get("/admin/devices", response_model=list[DeviceOut])
 def list_devices(_admin: dict = Depends(admin_dep)):
     db = get_db()
     rows = db.execute(
-        "SELECT device_id, device_name, android_version, model, last_seen, status FROM devices ORDER BY last_seen DESC"
+        "SELECT device_id, device_name, android_version, model, last_seen, status, live_location_active FROM devices ORDER BY last_seen DESC"
     ).fetchall()
     return [DeviceOut(**dict(r)) for r in rows]
 
@@ -476,7 +547,7 @@ def report_device_health(req: DeviceHealthReport, device: dict = Depends(device_
     try:
         _parse_utc(req.observed_at)
     except Exception:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid observed_at")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid observed_at")
     now = datetime.now(timezone.utc)
     received_at = now.isoformat()
     db = get_db()
@@ -928,14 +999,20 @@ def get_pending_commands(_device: dict = Depends(device_dep)):
     device_id = _device["sub"]
     db = get_db()
     rows = db.execute(
-        "SELECT command_id, command, created_at FROM commands"
+        "SELECT command_id, command, created_at, params FROM commands"
         " WHERE device_id = ? AND status = 'queued' ORDER BY created_at ASC",
         (device_id,),
     ).fetchall()
-    return [
-        {"command_id": r["command_id"], "command": r["command"], "created_at": r["created_at"]}
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        item = {"command_id": r["command_id"], "command": r["command"], "created_at": r["created_at"]}
+        if r["params"]:
+            try:
+                item["params"] = json.loads(r["params"])
+            except (TypeError, ValueError):
+                item["params"] = None
+        out.append(item)
+    return out
 
 
 @app.post("/device/commands/{command_id}/result", status_code=200)
@@ -991,7 +1068,35 @@ def _upsert_device_data(device_id: str, kind: str, payload: dict) -> None:
 @app.post("/device/location", status_code=200)
 def upload_location(req: LocationPayload, _device: dict = Depends(device_dep)):
     _upsert_device_data(_device["sub"], "location", req.model_dump())
+    # While live-location is active for this device, forward each new report to
+    # the configured Telegram admin chat (Google Maps link + timestamp).
+    _maybe_push_live_location_to_telegram(_device["sub"], req.model_dump())
     return {"ok": True}
+
+
+def _maybe_push_live_location_to_telegram(device_id: str, loc: dict) -> None:
+    """Send the latest location to Telegram when the device's live-location is on.
+
+    Best-effort and non-blocking for the upload path: never fail the location
+    upload if Telegram push fails.
+    """
+    try:
+        db = get_db()
+        row = db.execute("SELECT live_location_active FROM devices WHERE device_id = ?",
+                        (device_id,)).fetchone()
+        if row is None or not row[0]:
+            return
+        from .telegram import _send_message  # lazy: avoid heavy import cost
+        from .alerts import _chat_id
+        chat_id = _chat_id()
+        if chat_id is None:
+            return
+        lat, lng = loc.get("lat"), loc.get("lng")
+        ts = loc.get("timestamp") or ""
+        _send_message(chat_id,
+            f"📍 Live location {device_id} (updated {ts}):\nhttps://maps.google.com/?q={lat},{lng}")
+    except Exception as exc:  # never break the upload
+        logging.getLogger("mdm").warning("live-location telegram push failed: %s", exc)
 
 
 @app.get("/device/location")

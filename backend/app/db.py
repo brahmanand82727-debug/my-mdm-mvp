@@ -17,9 +17,10 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen       TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'registered',
     approved_at     TEXT,
-    revoked_at      TEXT,
+    revoked_at     TEXT,
     token_version   INTEGER NOT NULL DEFAULT 0,
-    parent_id       TEXT
+    parent_id       TEXT,
+    live_location_active INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS commands (
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS commands (
     command     TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE','REPORT_HEALTH')),
     status      TEXT NOT NULL DEFAULT 'queued',
     created_at  TEXT NOT NULL,
-    executed_at TEXT
+    executed_at TEXT,
+    params      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS schedules (
@@ -131,9 +133,10 @@ def _rebuild_commands(conn: sqlite3.Connection) -> None:
         " command_id TEXT PRIMARY KEY,"
         " device_id TEXT NOT NULL REFERENCES devices(device_id),"
         " command TEXT NOT NULL CHECK (command IN ('LOCK','UNLOCK','STATUS','LOCATION','START_LIVE_LOCATION','STOP_LIVE_LOCATION','REPORT_USAGE','REPORT_HEALTH')),"
-        " status TEXT NOT NULL DEFAULT 'queued',"
+        " status      TEXT NOT NULL DEFAULT 'queued',"
         " created_at TEXT NOT NULL,"
-        " executed_at TEXT)"
+        " executed_at TEXT,"
+        " params TEXT)"
     )
     conn.execute("INSERT INTO commands SELECT * FROM commands_old")
     conn.execute("DROP TABLE commands_old")
@@ -187,6 +190,15 @@ def _migrate_devices_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE devices ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
     if "parent_id" not in existing:
         conn.execute("ALTER TABLE devices ADD COLUMN parent_id TEXT")
+    if "live_location_active" not in existing:
+        conn.execute("ALTER TABLE devices ADD COLUMN live_location_active INTEGER NOT NULL DEFAULT 0")
+
+
+def _migrate_commands_params(conn: sqlite3.Connection) -> None:
+    """Idempotent additive migration: add commands.params (JSON) if absent."""
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(commands)").fetchall()}
+    if "params" not in existing:
+        conn.execute("ALTER TABLE commands ADD COLUMN params TEXT")
 
 
 def init_db() -> None:
@@ -204,6 +216,8 @@ def init_db() -> None:
             _rebuild_audit(conn)
         # Additive device lifecycle columns (idempotent).
         _migrate_devices_columns(conn)
+        # Additive commands.params column (idempotent).
+        _migrate_commands_params(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_schedules_device ON schedules(device_id, enabled)")
         conn.commit()
