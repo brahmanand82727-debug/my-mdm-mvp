@@ -109,13 +109,20 @@ function mapsLink(lat, lng) {
 function fmtTs(ts) {
   if (ts === undefined || ts === null || ts === "") return "\u2014";
   let d;
-  if (typeof ts === "number" || /^\d{10,13}$/.test(String(ts))) {
+  if (typeof ts === "number" || /^\d+$/.test(String(ts))) {
     const n = Number(ts);
-    d = new Date(n > 1e11 ? n : n * 1000);
+    if (n <= 0) return "\u2014";
+    // magnitude: >1e11 ms; 1e11..1e12 ambiguous -> treat >1e12 as ms, else seconds
+    const ms = n > 1e12 ? n : n * 1000;
+    d = new Date(ms);
   } else {
     d = new Date(String(ts).replace(" ", "T"));
   }
-  if (isNaN(d.getTime())) return String(ts);
+  if (isNaN(d.getTime())) return "\u2014";
+  // guard against bogus/future: before 2020 or beyond ~now+1yr -> placeholder
+  const MIN = new Date("2020-01-01T00:00:00Z").getTime();
+  const MAX = Date.now() + 365 * 86400000;
+  if (d.getTime() < MIN || d.getTime() > MAX) return "\u2014";
   try {
     return d.toLocaleString("en-IN", {
       timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
