@@ -67,6 +67,18 @@ CREATE TABLE IF NOT EXISTS device_data (
     PRIMARY KEY (device_id, kind)
 );
 
+CREATE TABLE IF NOT EXISTS locations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   TEXT NOT NULL REFERENCES devices(device_id),
+    latitude    REAL NOT NULL,
+    longitude   REAL NOT NULL,
+    accuracy    REAL,
+    timestamp   TEXT NOT NULL,  -- client-reported ISO timestamp
+    created_at  TEXT NOT NULL   -- server receive time
+);
+CREATE INDEX IF NOT EXISTS idx_locations_device_ts
+    ON locations(device_id, timestamp DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS audit (
     audit_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     command_id TEXT,

@@ -134,9 +134,11 @@ def test_location_upload_inactive_does_not_error(client, admin_headers):
 
 def test_dashboard_has_live_location_controls(client, admin_headers):
     js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text()
+    html = (ROOT / "backend" / "static" / "dashboard" / "index.html").read_text()
+    src = js + "\n" + html  # controls + logic may live in either file
     for needle in ("Start Live", "Stop Live", "Location", "Usage", "interval_sec",
                    "maps.google.com", "live_location_active", "LIVE"):
-        assert needle in js, f"dashboard missing: {needle}"
+        assert needle in src, f"dashboard missing: {needle}"
     # New admin endpoints reachable.
     did, _ = _register(client)
     assert client.post(f"/admin/devices/{did}/start-live-location",
@@ -150,8 +152,39 @@ def test_dashboard_has_live_location_controls(client, admin_headers):
 def test_dashboard_ui_polish_tokens():
     css = (ROOT / "backend" / "static" / "dashboard" / "styles.css").read_text()
     js = (ROOT / "backend" / "static" / "dashboard" / "app.js").read_text()
-    # Wider layout + grouped action rows + dark dropdown + readable live column.
-    for needle in ("max-width: 1400px", "actions-grid", "actions-row", "gap: 8px",
-                   "btn-success", "btn-stop", "btn-info", "select.sel", "#1e293b",
-                   "badge.live", "badge.idle", "map-link", "Open Map"):
-        assert needle in css or needle in js, f"UI polish missing: {needle}"
+    html = (ROOT / "backend" / "static" / "dashboard" / "index.html").read_text()
+    # Apple Clean Bento modular design (PR #16) tokens.
+    for needle in ("kpi-strip", "device-card", "tab-bar", "module-placeholder",
+                  "usage-row", "live-track", "pings-counter", "controls-bar"):
+        assert needle in css or needle in js or needle in html, f"UI polish missing: {needle}"
+    # No old table-action-row markup required by the Bento redesign.
+    assert "actions-grid" not in css and "actions-grid" not in js
+
+
+
+def test_device_locations_history_newest_first(client, admin_headers):
+    did, token = _register(client)
+    for lat, lng, ts in ((1.0, 2.0, "2026-12-26T10:00:00Z"),
+                        (3.0, 4.0, "2026-12-26T11:00:00Z"),
+                        (5.0, 6.0, "2026-12-26T12:00:00Z")):
+        assert client.post("/device/location",
+                          json={"lat": lat, "lng": lng, "timestamp": ts},
+                          headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+    resp = client.get(f"/admin/devices/{did}/locations", headers=admin_headers)
+    assert resp.status_code == 200, resp.text
+    j = resp.json()
+    assert j["live_location_active"] is False
+    assert len(j["locations"]) == 3
+    # Newest first: 12:00 (lat 5.0) first.
+    assert j["locations"][0]["latitude"] == 5.0
+    assert j["locations"][0]["maps_url"] == "https://maps.google.com/?q=5.0,6.0"
+    assert j["locations"][2]["latitude"] == 1.0
+    # limit respected.
+    limited = client.get(f"/admin/devices/{did}/locations?limit=2",
+                        headers=admin_headers).json()
+    assert len(limited["locations"]) == 2
+
+
+def test_device_locations_unknown_device_404(client, admin_headers):
+    assert client.get("/admin/devices/nope/locations", headers=admin_headers).status_code == 404

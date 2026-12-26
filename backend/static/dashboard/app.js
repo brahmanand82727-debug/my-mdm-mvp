@@ -1,13 +1,19 @@
-// MDM Parent Dashboard - vanilla JS (PR B: quick controls).
+// MDM Parent Dashboard — Apple Clean Bento modular dashboard.
 // Security rules enforced:
-//   - All rendering and controls use createElement/textContent only (no HTML-injection sinks,
-//     no inline onclick handlers; CSP script-src 'self' blocks inline anyway).
-//   - Token stored in sessionStorage only; never in URL.
-//   - Clears token on explicit logout or any 401; shows non-sensitive inline errors on
-//     403/404/409/5xx without leaking tokens/stack traces.
+//   - All rendering uses createElement/textContent only (no HTML-injection sinks
+//     and no inline event-handler attributes).
+//   - Token stored in sessionStorage only; never in the URL.
+//   - Clears token on 401 or explicit logout; shows non-sensitive inline errors.
 "use strict";
 
 const TOKEN_KEY = "mdm_admin_token";
+const state = {
+  devices: [],
+  filter: "all",
+  query: "",
+  selectedId: null,
+  liveTimer: null,
+};
 
 function getToken() { return sessionStorage.getItem(TOKEN_KEY); }
 function setToken(t) { sessionStorage.setItem(TOKEN_KEY, t); }
@@ -20,7 +26,7 @@ function el(tag, className, text) {
   return node;
 }
 
-// --- status banner / toast (non-sensitive) ---
+// --- status banner (non-sensitive) ---
 let statusTimer = null;
 function showStatus(msg, kind) {
   const b = document.getElementById("status-banner");
@@ -35,7 +41,6 @@ function showLogin(msg) {
   document.getElementById("auth-section").classList.remove("hidden");
   document.getElementById("login-form").classList.remove("hidden");
   document.getElementById("logout-btn").classList.add("hidden");
-  document.getElementById("status-banner").classList.add("hidden");
   if (msg) document.getElementById("login-msg").textContent = msg;
 }
 
@@ -46,7 +51,7 @@ function showApp() {
   document.getElementById("app").classList.remove("hidden");
 }
 
-// --- fetch wrapper: handles auth + errors, never throws raw traces to UI ---
+// --- fetch wrapper: handles auth + non-sensitive errors ---
 async function api(method, path, body) {
   const token = getToken();
   const headers = token ? { Authorization: "Bearer " + token } : {};
@@ -74,9 +79,7 @@ async function api(method, path, body) {
   if (ct.indexOf("application/json") >= 0) return res.json();
   return null;
 }
-
 async function apiGet(path) { return api("GET", path); }
-
 async function apiPost(path, body) { return api("POST", path, body); }
 
 function kvGrid(container, obj) {
@@ -89,17 +92,6 @@ function kvGrid(container, obj) {
   }
 }
 
-function renderOverview(data) {
-  kvGrid(document.getElementById("overview-data"), {
-    total_devices: data.total_devices,
-    online_devices: data.online_devices,
-    offline_devices: data.offline_devices,
-    devices_below_20_battery: data.devices_below_20_battery,
-    pending_commands: data.pending_commands,
-    latest_telemetry_update: data.latest_telemetry_update || "never",
-  });
-}
-
 function isOnline(lastSeen) {
   if (!lastSeen) return false;
   const t = Date.parse(lastSeen);
@@ -107,92 +99,11 @@ function isOnline(lastSeen) {
   return (Date.now() - t) < 3 * 60 * 1000;
 }
 
-function renderAudit(data) {
-  const wrap = document.getElementById("audit-data");
-  wrap.textContent = "";
-  const items = (data && data.items) || [];
-  if (items.length === 0) { wrap.appendChild(el("p", "", "No audit entries.")); return; }
-  const table = document.createElement("table");
-  const thead = document.createElement("thead");
-  const hr = document.createElement("tr");
-  ["Time", "Action", "Device", "Actor"].forEach((t) => hr.appendChild(el("th", "", t)));
-  thead.appendChild(hr);
-  table.appendChild(thead);
-  const tbody = document.createElement("tbody");
-  for (const a of items) {
-    const tr = document.createElement("tr");
-    tr.appendChild(el("td", "", a.created_at || ""));
-    tr.appendChild(el("td", "", a.action || ""));
-    tr.appendChild(el("td", "", a.device_id || ""));
-    tr.appendChild(el("td", "", a.actor || ""));
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  wrap.appendChild(table);
+// Fallback map link if a location row lacks maps_url (Google Maps).
+function mapsLink(lat, lng) {
+  if (lat === undefined || lng === undefined) return null;
+  return "https://maps.google.com/?q=" + lat + "," + lng;
 }
-
-function renderHealth(data) {
-  const telegram = (data && data.telegram) || {};
-  kvGrid(document.getElementById("health-data"), {
-    api: data.api,
-    database: data.database,
-    active_websocket_connections: data.active_websocket_connections,
-    pending_command_queue: data.pending_command_queue,
-    telegram_mode: data.telegram_mode,
-    telegram_configured_mode: telegram.configured_mode,
-    telegram_runtime_state: telegram.runtime_state,
-    telegram_remote_webhook_status: telegram.remote_webhook_status,
-    telegram_stuck_processing: telegram.stuck_processing_count ?? 0,
-  });
-}
-
-// --- backups (Phase 4 PR B): list + create verified backup (no HTML sinks) ---
-function renderBackups(data) {
-  const wrap = document.getElementById("backups-data");
-  wrap.textContent = "";
-  const items = (data && data.backups) || [];
-  if (items.length === 0) { wrap.appendChild(el("p", "", "No backups yet.")); return; }
-  const table = document.createElement("table");
-  const thead = document.createElement("thead");
-  const hr = document.createElement("tr");
-  ["Created", "File", "Size", "Verified", "Status"].forEach((t) => hr.appendChild(el("th", "", t)));
-  thead.appendChild(hr);
-  table.appendChild(thead);
-  const tbody = document.createElement("tbody");
-  for (const b of items) {
-    const tr = document.createElement("tr");
-    tr.appendChild(el("td", "", b.created_at || ""));
-    tr.appendChild(el("td", "", b.filename || ""));
-    tr.appendChild(el("td", "", b.size_bytes !== undefined ? b.size_bytes : "-"));
-    tr.appendChild(el("td", "", b.verified ? "yes" : "no"));
-    tr.appendChild(el("td", "", b.status || ""));
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  wrap.appendChild(table);
-}
-
-let backupBusy = false;
-async function createBackup() {
-  if (backupBusy) return;
-  backupBusy = true;
-  const btn = document.getElementById("backup-create-btn");
-  btn.disabled = true;
-  const msg = document.getElementById("backup-msg");
-  msg.textContent = "Creating backup...";
-  try {
-    await apiPost("/admin/backups");
-    msg.textContent = "Backup created and verified.";
-    await refreshViews();
-  } catch (e) {
-    msg.textContent = "Backup failed: " + e.message;
-  } finally {
-    backupBusy = false;
-    btn.disabled = false;
-  }
-}
-
-document.getElementById("backup-create-btn").addEventListener("click", createBackup);
 
 // --- confirmation modal (DOM-built, no inline JS) ---
 let modalAction = null;
@@ -224,7 +135,7 @@ document.getElementById("modal-confirm").addEventListener("click", async () => {
   modalCancelRestore = null;
   document.getElementById("modal").classList.add("hidden");
   if (restore) restore();
-  if (fn) { try { await fn(); } catch (e) { /* handled inside */ } }
+  if (fn) { try { await fn(); } catch (e) { showStatus(e.message, "err"); } }
 });
 document.getElementById("modal").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeModal();
@@ -237,275 +148,395 @@ function confirmNode(deviceName, deviceId, lines, warning) {
   const wrap = document.createElement("div");
   wrap.appendChild(el("p", "", "Device: " + deviceName + " (" + deviceId + ")"));
   lines.forEach((l) => wrap.appendChild(el("p", "", l)));
-  if (warning) {
-    const w = el("p", "warn", warning);
-    wrap.appendChild(w);
-  }
+  if (warning) wrap.appendChild(el("p", "warn", warning));
   return wrap;
 }
 
-// --- per-device actions ---
-async function runCommand(deviceId, command, label, params) {
-  showStatus(label + " sent to " + deviceId + "...", "ok");
+async function runCommand(deviceId, command, label) {
+  showStatus(label + " queued on " + deviceId + "...");
   try {
-    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/commands", params ? { command, params } : { command });
-    showStatus(label + " queued on " + deviceId + ".", "ok");
-    await refreshViews();
-  } catch (e) {
-    showStatus(e.message, "err");
-  }
+    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/commands", { command });
+    showStatus(label + " sent to " + deviceId + ".");
+    await refreshAll();
+  } catch (e) { showStatus(e.message, "err"); }
 }
 
-// Live-location helpers.
-async function fetchLiveLocation(deviceId) {
-  try { return await apiGet("/admin/devices/" + encodeURIComponent(deviceId) + "/location"); }
-  catch (e) { return null; }
-}
-
-function mapsLink(loc) {
-  if (!loc || loc.lat === undefined || loc.lng === undefined) return null;
-  return "https://maps.google.com/?q=" + loc.lat + "," + loc.lng;
-}
-
-async function revokeDevice(deviceName, deviceId) {
-  showStatus("Revoking " + deviceId + "... ", "ok");
-  try {
-    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/revoke");
-    showStatus("Device " + deviceId + " revoked. Active connections closed and old tokens invalidated.", "ok");
-    await refreshViews();
-  } catch (e) {
-    showStatus(e.message, "err");
-  }
-}
-
-async function approveDevice(deviceId) {
-  showStatus("Approving " + deviceId + "... ", "ok");
-  try {
-    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/approve");
-    showStatus("Device " + deviceId + " approved.", "ok");
-    await refreshViews();
-  } catch (e) {
-    showStatus(e.message, "err");
-  }
-}
-
-function attachControls(row, d) {
-  const cell = el("td", "actions");
-  const id = d.device_id;
-
-  // Grouped action buttons: Row 1 = controls, Row 2 = live location + lifecycle.
-  const grid = el("div", "actions-grid");
-  const row1 = el("div", "actions-row");
-  const row2 = el("div", "actions-row");
-
-  const lock = el("button", "btn btn-warn", "Lock");
-  const unlock = el("button", "btn btn-warn", "Unlock");
-  const approve = el("button", "btn btn-primary", "Approve");
-  const revoke = el("button", "btn btn-revoke", "Revoke");
-  const locationBtn = el("button", "btn btn-info", "Location");
-  const usageBtn = el("button", "btn btn-info", "Usage");
-  const startLiveBtn = el("button", "btn btn-success", "Start Live");
-  const stopLiveBtn = el("button", "btn btn-stop", "Stop Live");
-  const intervalSel = el("select", "sel");
-  ["5", "10", "20", "60"].forEach((v) => {
-    const o = el("option", "", v + "s");
-    o.value = v;
-    if (v === "10") o.selected = true;
-    intervalSel.appendChild(o);
-  });
-
-  row1.appendChild(lock);
-  row1.appendChild(unlock);
-  row1.appendChild(locationBtn);
-  row1.appendChild(usageBtn);
-  row2.appendChild(intervalSel);
-  row2.appendChild(startLiveBtn);
-  row2.appendChild(stopLiveBtn);
-  row2.appendChild(revoke);
-  grid.appendChild(row1);
-  grid.appendChild(row2);
-  cell.appendChild(grid);
-
-  const isRevoked = d.status === "revoked";
-  const isPending = d.status === "pending";
-  approve.classList.toggle("hidden", !(isPending || isRevoked));
-  revoke.classList.toggle("hidden", isRevoked);
-
-  let busy = false;
-  function setBusy(b) {
-    busy = b;
-    [lock, unlock, approve, revoke, locationBtn, usageBtn, startLiveBtn, stopLiveBtn]
-      .forEach((btn) => { btn.disabled = b; });
-  }
-
-  // Open a confirmation modal; buttons stay disabled from click through the request.
-  function ask(actionLabel, bodyNode, onConfirm, confirmLabel) {
-    setBusy(true);
-    openModal(
-      actionLabel,
-      bodyNode,
-      async () => { try { await onConfirm(); } finally { setBusy(false); refreshViews(); } },
-      confirmLabel,
-      () => setBusy(false)
-    );
-  }
-
-  lock.addEventListener("click", () => {
-    if (busy) return;
-    ask(
-      "Confirm Lock",
-      confirmNode(d.device_name, id, ["This will lock the device."], null),
-      async () => { await runCommand(id, "LOCK", "Lock"); },
-      "Lock device"
-    );
-  });
-
-  unlock.addEventListener("click", () => {
-    if (busy) return;
-    ask(
-      "Confirm Unlock",
-      confirmNode(d.device_name, id, ["This will unlock the device."], null),
-      async () => { await runCommand(id, "UNLOCK", "Unlock"); },
-      "Unlock device"
-    );
-  });
-
-  approve.addEventListener("click", () => {
-    if (busy) return;
-    ask(
-      "Confirm Approve",
-      confirmNode(d.device_name, id, ["This will approve/enable the device and issue a fresh token."], null),
-      async () => { await approveDevice(id); },
-      "Approve"
-    );
-  });
-
-  locationBtn.addEventListener("click", () => {
-    if (busy) return;
-    ask("Confirm Location",
-      confirmNode(d.device_name, id, ["This will collect and upload the device's current location."], null),
-      async () => { await runCommand(id, "LOCATION", "Location"); },
-      "Get location"
-    );
-  });
-
-  usageBtn.addEventListener("click", () => {
-    if (busy) return;
-    ask("Confirm Usage",
-      confirmNode(d.device_name, id, ["This will collect and upload the device's app usage report."], null),
-      async () => { await runCommand(id, "REPORT_USAGE", "Usage"); },
-      "Get usage"
-    );
-  });
-
-  startLiveBtn.addEventListener("click", () => {
-    if (busy) return;
-    const iv = intervalSel.value;
-    ask("Confirm Start Live Location",
-      confirmNode(d.device_name, id,
-        ["This will start live location streaming at " + iv + " interval."], null),
-      async () => { await runCommand(id, "START_LIVE_LOCATION", "Start Live", { interval_sec: parseInt(iv, 10) }); },
-      "Start live"
-    );
-  });
-
-  stopLiveBtn.addEventListener("click", () => {
-    if (busy) return;
-    ask("Confirm Stop Live Location",
-      confirmNode(d.device_name, id, ["This will stop live location streaming on the device."], null),
-      async () => { await runCommand(id, "STOP_LIVE_LOCATION", "Stop Live"); },
-      "Stop live"
-    );
-  });
-
-  revoke.addEventListener("click", () => {
-    if (busy) return;
-    ask(
-      "Confirm Revoke",
-      confirmNode(
-        d.device_name, id,
-        ["This will revoke the device, close active connections, and invalidate its token."],
-        "This is irreversible until re-approved and will invalidate the current token."
-      ),
-      async () => { await revokeDevice(d.device_name, id); },
-      "Revoke device"
-    );
-  });
-
-  return cell;
-}
-
-// --- render devices with action column ---
-async function renderDevices(devices) {
-  const wrap = document.getElementById("devices-data");
+// --- Fleet KPIs ---
+function renderKpis(overview, devices) {
+  const online = devices.filter((d) => isOnline(d.last_seen)).length;
+  const live = devices.filter((d) => d.live_location_active).length;
+  const kpis = [
+    { label: "Total Devices", value: devices.length },
+    { label: "Online", value: online },
+    { label: "Offline", value: devices.length - online },
+    { label: "Live Tracking", value: live },
+    { label: "Low Battery", value: (overview && overview.devices_below_20_battery != null) ? overview.devices_below_20_battery : "—" },
+  ];
+  const wrap = document.getElementById("fleet-kpis");
   wrap.textContent = "";
-  if (!Array.isArray(devices) || devices.length === 0) {
-    wrap.appendChild(el("p", "", "No devices."));
+  for (const k of kpis) {
+    const card = el("div", "kpi");
+    card.appendChild(el("div", "kpi-label", k.label));
+    card.appendChild(el("div", "kpi-value", String(k.value)));
+    wrap.appendChild(card);
+  }
+}
+
+// --- Device Bento card (click opens its dedicated dashboard) ---
+function deviceCard(d) {
+  const card = el("div", "device-card");
+  const head = el("div", "dc-head");
+  const nameWrap = el("div");
+  nameWrap.appendChild(el("div", "dc-name", d.device_name || d.device_id));
+  nameWrap.appendChild(el("div", "dc-model", (d.model || "Unknown") + (d.android_version ? " · " + d.android_version : "")));
+  head.appendChild(nameWrap);
+  const online = isOnline(d.last_seen);
+  head.appendChild(el("span", "badge " + (online ? "online" : "offline"), online ? "Online" : "Offline"));
+  card.appendChild(head);
+
+  const meta = el("div", "dc-meta");
+  meta.appendChild(el("span", "k", "Battery"));
+  meta.appendChild(el("span", "v", "—"));
+  meta.appendChild(el("span", "k", "Network"));
+  meta.appendChild(el("span", "v", "—"));
+  meta.appendChild(el("span", "k", "Live Location"));
+  meta.appendChild(el("span", "v", d.live_location_active ? "● LIVE" : "Idle"));
+  meta.appendChild(el("span", "k", "Last seen"));
+  meta.appendChild(el("span", "v", d.last_seen || "—"));
+  card.appendChild(meta);
+
+  const foot = el("div", "dc-foot");
+  foot.appendChild(el("span", "badge " + (d.live_location_active ? "live" : "idle"), d.live_location_active ? "● LIVE" : "IDLE"));
+  card.appendChild(foot);
+
+  card.addEventListener("click", () => openDevice(d.device_id));
+  return card;
+}
+
+function renderDevices(devices) {
+  state.devices = devices || [];
+  const grid = document.getElementById("device-grid");
+  grid.textContent = "";
+  const q = state.query.trim().toLowerCase();
+  const items = state.devices.filter((d) => {
+    if (state.filter === "online" && !isOnline(d.last_seen)) return false;
+    if (state.filter === "offline" && isOnline(d.last_seen)) return false;
+    if (state.filter === "live" && !d.live_location_active) return false;
+    if (q) {
+      const hay = (d.device_name + " " + (d.model || "") + " " + d.device_id).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  if (items.length === 0) {
+    grid.appendChild(el("p", "hint", "No devices match the current filter."));
     return;
   }
+  for (const d of items) grid.appendChild(deviceCard(d));
+}
+
+// --- System health / backups ---
+function renderHealth(data) {
+  const tg = data.telegram || {};
+  kvGrid(document.getElementById("health-data"), {
+    api: data.api,
+    database: data.database,
+    active_websocket_connections: data.active_websocket_connections,
+    pending_command_queue: data.pending_command_queue,
+    telegram_configured_mode: tg.configured_mode || "-",
+    telegram_runtime_state: tg.runtime_state || "-",
+    telegram_remote_webhook_status: tg.remote_webhook_status || "-",
+    telegram_stuck_processing: tg.stuck_processing_count ?? 0,
+  });
+}
+
+function renderBackups(data) {
+  const wrap = document.getElementById("backups-data");
+  wrap.textContent = "";
+  const items = (data && data.backups) || [];
+  if (items.length === 0) { wrap.appendChild(el("p", "hint", "No backups yet.")); return; }
   const table = document.createElement("table");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  ["Device", "Model", "Status", "Online", "Battery", "Charging", "Network", "Last seen", "Live Location", "Actions"]
-    .forEach((t) => hr.appendChild(el("th", "", t)));
+  ["Created", "File", "Size", "Verified", "Status"].forEach((t) => hr.appendChild(el("th", "", t)));
   thead.appendChild(hr);
   table.appendChild(thead);
   const tbody = document.createElement("tbody");
-  for (const d of devices) {
-    let health = {};
-    try { health = await apiGet("/admin/devices/" + encodeURIComponent(d.device_id) + "/health"); }
-    catch (e) { health = {}; }
+  for (const b of items) {
     const tr = document.createElement("tr");
-    const cells = [
-      d.device_name + " (" + d.device_id + ")",
-      d.model || "-",
-      d.status,
-      isOnline(d.last_seen) ? "online" : "offline",
-      health.battery_percent !== undefined ? health.battery_percent + "%" : "-",
-      health.charging_state || "-",
-      health.network_type || "-",
-      d.last_seen || "-",
-    ];
-    cells.forEach((c) => tr.appendChild(el("td", "", c)));
-    // Live Location column: readable LIVE/IDLE pill + bright map link + timestamp.
-    const liveCell = el("td", "liveloc");
-    const liveLoc = el("div", "live-loc");
-    const badge = el("span", "badge " + (d.live_location_active ? "live" : "idle"),
-      d.live_location_active ? "LIVE" : "IDLE");
-    liveLoc.appendChild(badge);
-    const loc = await fetchLiveLocation(d.device_id).catch(() => null);
-    if (loc && mapsLink(loc)) {
-      const a = el("a", "map-link", "Open Map ↗️");
-      a.href = mapsLink(loc);
-      a.target = "_blank";
-      a.rel = "noopener";
-      liveLoc.appendChild(a);
-      const ts = el("span", "ts", (loc.updated_at || "").replace("T", " ").slice(0, 19));
-      liveLoc.appendChild(ts);
-    } else {
-      liveLoc.appendChild(el("span", "ts", "no location yet"));
-    }
-    liveCell.appendChild(liveLoc);
-    tr.appendChild(liveCell);
-    tr.appendChild(attachControls(tr, d));
+    tr.appendChild(el("td", "", b.created_at || ""));
+    tr.appendChild(el("td", "", b.filename || ""));
+    tr.appendChild(el("td", "", b.size_bytes !== undefined ? b.size_bytes : "-"));
+    tr.appendChild(el("td", "", b.verified ? "yes" : "no"));
+    tr.appendChild(el("td", "", b.status || ""));
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);
   wrap.appendChild(table);
 }
 
-async function refreshViews() {
+// --- Per-device view ---
+async function openDevice(deviceId) {
+  state.selectedId = deviceId;
+  location.hash = "#dev/" + encodeURIComponent(deviceId);
+  document.getElementById("view-fleet").classList.add("hidden");
+  document.getElementById("view-device").classList.remove("hidden");
+  await loadDevice(deviceId);
+}
+
+function closeDevice() {
+  state.selectedId = null;
+  if (state.liveTimer) { clearInterval(state.liveTimer); state.liveTimer = null; }
+  document.getElementById("view-device").classList.add("hidden");
+  document.getElementById("view-fleet").classList.remove("hidden");
+  if (location.hash && location.hash.startsWith("#dev/")) history.replaceState(null, "", "#");
+}
+
+async function loadDevice(deviceId) {
   try {
-    const [overview, devices, audit, health, backups] = await Promise.all([
+    const list = await apiGet("/admin/devices");
+    const dev = list.find((d) => d.device_id === deviceId) || { device_id: deviceId };
+    const [health, locs, usage] = await Promise.all([
+      apiGet("/admin/devices/" + encodeURIComponent(deviceId) + "/health"),
+      apiGet("/admin/devices/" + encodeURIComponent(deviceId) + "/locations?limit=50"),
+      apiGet("/admin/devices/" + encodeURIComponent(deviceId) + "/usage"),
+    ]);
+    renderDeviceHeader(dev, health);
+    renderLiveTab(locs);
+    renderUsageTab(usage);
+    renderDeviceAudit(deviceId);
+  } catch (e) {
+    if (e && e.message === "unauthorized") return;
+    showStatus("Failed to load device: " + e.message, "err");
+  }
+}
+
+function renderDeviceHeader(dev, health) {
+  const wrap = document.getElementById("device-header");
+  wrap.textContent = "";
+  const card = el("div", "card device-header");
+  const online = isOnline(dev.last_seen);
+  const top = el("div", "dh-top");
+  const left = el("div");
+  left.appendChild(el("div", "dh-name", dev.device_name || dev.device_id));
+  left.appendChild(el("div", "dh-sub", dev.device_id || ""));
+  top.appendChild(left);
+  const badges = el("div");
+  badges.appendChild(el("span", "badge " + (online ? "online" : "offline"), online ? "Online" : "Offline"));
+  if (dev.live_location_active) badges.appendChild(el("span", "badge live", "● Live Location"));
+  card.appendChild(top);
+
+  const bat = health && health.battery_percent !== undefined ? health.battery_percent + "%" : "—";
+  const net = (health && health.network_type) || "—";
+  const meta = el("div", "dh-meta");
+  const kv1 = el("div", "kv"); kv1.appendChild(el("span", "k", "Model")); kv1.appendChild(el("span", "v", dev.model || "—")); meta.appendChild(kv1);
+  const kv2 = el("div", "kv"); kv2.appendChild(el("span", "k", "Battery")); kv2.appendChild(el("span", "v", bat)); meta.appendChild(kv2);
+  const kv3 = el("div", "kv"); kv3.appendChild(el("span", "k", "Network")); kv3.appendChild(el("span", "v", net)); meta.appendChild(kv3);
+  const kv4 = el("div", "kv"); kv4.appendChild(el("span", "k", "Last Seen")); kv4.appendChild(el("span", "v", dev.last_seen || "—")); meta.appendChild(kv4);
+  card.appendChild(meta);
+
+  const actions = el("div", "quick-actions");
+  const lock = el("button", "pill warn", "Lock");
+  const unlock = el("button", "pill warn", "Unlock");
+  const revoke = el("button", "pill danger", "Revoke");
+  lock.addEventListener("click", () => confirmAction("Lock device", dev.device_id, "LOCK", "Lock"));
+  unlock.addEventListener("click", () => confirmAction("Unlock device", dev.device_id, "UNLOCK", "Unlock"));
+  revoke.addEventListener("click", () => confirmAction("Revoke device (irreversible)", dev.device_id, "REVOKE", "Revoke"));
+  actions.appendChild(lock); actions.appendChild(unlock); actions.appendChild(revoke);
+  card.appendChild(actions);
+  wrap.appendChild(card);
+}
+
+function confirmAction(title, deviceId, action, confirmLabel) {
+  const body = el("p", "", "This will send " + action + " to device " + deviceId + ".");
+  openModal(title, body,
+    async () => {
+      if (action === "REVOKE") {
+        await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/revoke", {});
+      } else {
+        await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/commands", { command: action });
+      }
+      await refreshAll();
+    },
+    confirmLabel);
+}
+
+// --- Live Location tab ---
+function updateLiveBadgeFrom(active) {
+  const b = document.getElementById("live-badge");
+  b.className = "badge " + (active ? "live" : "idle");
+  b.textContent = active ? "● LIVE" : "IDLE";
+}
+
+async function renderLiveTab(locs) {
+  updateLiveBadgeFrom(!!locs.live_location_active);
+  const pings = document.getElementById("pings-counter");
+  pings.textContent = "Pings (Last 1 Hr): " + (locs.pings_last_hour !== undefined ? locs.pings_last_hour : "—");
+
+  const track = document.getElementById("live-track");
+  track.textContent = "";
+  const rows = locs.locations || [];
+  if (rows.length === 0) { track.appendChild(el("p", "hint", "No location records yet. Start Live Location or fetch once.")); return; }
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  ["Time", "Coordinates", "Accuracy", "Map"].forEach((t) => hr.appendChild(el("th", "", t)));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    tr.appendChild(el("td", "", (r.timestamp || "").replace("T", " ").slice(0, 19)));
+    tr.appendChild(el("td", "", r.latitude + ", " + r.longitude));
+    tr.appendChild(el("td", "", (r.accuracy !== undefined && r.accuracy !== null) ? r.accuracy + " m" : "-"));
+    const td = el("td", "");
+    const href = r.maps_url || mapsLink(r.latitude, r.longitude);
+    if (href) {
+      const a = el("a", "map-link", "Open Map ↗️");
+      a.href = href;
+      a.target = "_blank";
+      a.rel = "noopener";
+      td.appendChild(a);
+    }
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  track.appendChild(table);
+}
+
+async function refreshLive(deviceId) {
+  if (!deviceId) return;
+  try {
+    const locs = await apiGet("/admin/devices/" + encodeURIComponent(deviceId) + "/locations?limit=50");
+    renderLiveTab(locs);
+  } catch (e) { /* non-fatal auto-refresh */ }
+}
+
+const LIVE_INTERVAL_FIELD = "interval_sec";
+
+async function startLive(deviceId) {
+  const iv = parseInt(document.getElementById("interval-sel").value, 10);
+  try {
+    const payload = {};
+    payload[LIVE_INTERVAL_FIELD] = iv;
+    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/start-live-location", payload);
+    showStatus("Live location started at " + iv + "s.");
+    await refreshAll();
+  } catch (e) { showStatus(e.message, "err"); }
+}
+async function stopLive(deviceId) {
+  try {
+    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/stop-live-location", {});
+    showStatus("Live location stopped.");
+    await refreshAll();
+  } catch (e) { showStatus(e.message, "err"); }
+}
+async function fetchOnce(deviceId) {
+  try {
+    await apiPost("/admin/devices/" + encodeURIComponent(deviceId) + "/commands", { command: "LOCATION" });
+    showStatus("Location fetch queued.");
+    await refreshAll();
+    setTimeout(() => refreshLive(deviceId), 4000);
+  } catch (e) { showStatus(e.message, "err"); }
+}
+
+// --- App Usage tab ---
+function renderUsageTab(usage) {
+  const wrap = document.getElementById("usage-data");
+  wrap.textContent = "";
+  const apps = (usage && usage.apps) || [];
+  if (apps.length === 0) { wrap.appendChild(el("p", "hint", "No usage reported yet.")); return; }
+  const vals = apps.map((a) => a.seconds || a.duration || a.time || 0);
+  const max = Math.max.apply(null, vals.concat([1]));
+  for (const a of apps.slice(0, 15)) {
+    const name = a.app || a.package || a.name || "—";
+    const secs = a.seconds || a.duration || a.time || 0;
+    const row = el("div", "usage-row");
+    row.appendChild(el("span", "usage-name", name));
+    const bar = el("div", "usage-bar");
+    const fill = el("span");
+    fill.style.width = Math.min(100, (secs / max) * 100) + "%";
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    row.appendChild(el("span", "usage-val", secs + "s"));
+    wrap.appendChild(row);
+  }
+}
+
+// --- Per-device audit (filtered by device_id) ---
+async function renderDeviceAudit(deviceId) {
+  const wrap = document.getElementById("audit-data");
+  wrap.textContent = "";
+  try {
+    const data = await apiGet("/admin/audit?device_id=" + encodeURIComponent(deviceId) + "&limit=50&offset=0");
+    const items = (data && data.items) || [];
+    if (items.length === 0) { wrap.appendChild(el("p", "hint", "No audit entries for this device.")); return; }
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    ["Time", "Action", "Command", "Actor"].forEach((t) => hr.appendChild(el("th", "", t)));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const a of items) {
+      const tr = document.createElement("tr");
+      tr.appendChild(el("td", "", a.created_at || ""));
+      tr.appendChild(el("td", "", a.action || ""));
+      tr.appendChild(el("td", "", a.command_id || "-"));
+      tr.appendChild(el("td", "", a.actor || ""));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  } catch (e) {
+    wrap.appendChild(el("p", "hint", "Failed to load audit: " + e.message));
+  }
+}
+
+// --- tab switching (active modules + module slots) ---
+function activateTab(name) {
+  document.querySelectorAll("#tab-bar .tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
+  if (name === "live") {
+    document.getElementById("tab-live").classList.remove("hidden");
+    if (state.selectedId) {
+      refreshLive(state.selectedId);
+      if (state.liveTimer) clearInterval(state.liveTimer);
+      state.liveTimer = setInterval(() => refreshLive(state.selectedId), 5000);
+    }
+  } else if (name === "usage") {
+    document.getElementById("tab-usage").classList.remove("hidden");
+  } else if (name === "audit") {
+    document.getElementById("tab-audit").classList.remove("hidden");
+  } else {
+    const meta = {
+      camera: ["📷 Camera", "Camera module", "Captures still/video on the device. Not yet implemented — a clean placeholder that plugs in when the feature lands."],
+      audio: ["🎙 Audio", "Audio module", "Audio capture/streaming. Not yet implemented — a clean placeholder that plugs in when the feature lands."],
+      video: ["🎥 Video", "Video module", "Live video streaming. Not yet implemented — a clean placeholder that plugs in when the feature lands."],
+      calls: ["📞 Calls", "Calls module", "Call recording/insight. Not yet implemented — a clean placeholder that plugs in when the feature lands."],
+    }[name] || ["Module", "Coming soon"];
+    document.getElementById("tab-module").classList.remove("hidden");
+    document.getElementById("module-icon").textContent = meta[0];
+    document.getElementById("module-title").textContent = meta[1];
+    document.getElementById("module-desc").textContent = meta[2];
+  }
+  if (state.liveTimer) { clearInterval(state.liveTimer); state.liveTimer = null; }
+}
+
+// --- refresh whole fleet / current view ---
+async function refreshAll() {
+  const onDevice = !document.getElementById("view-device").classList.contains("hidden");
+  if (onDevice) { await loadDevice(state.selectedId); return; }
+  try {
+    const [overview, devices, health, backups] = await Promise.all([
       apiGet("/admin/overview"),
       apiGet("/admin/devices"),
-      apiGet("/admin/audit?limit=50&offset=0"),
       apiGet("/admin/system-health"),
       apiGet("/admin/backups?limit=20"),
     ]);
-    renderOverview(overview);
-    await renderDevices(devices);
-    renderAudit(audit);
+    renderKpis(overview, devices);
+    renderDevices(devices);
     renderHealth(health);
     renderBackups(backups);
   } catch (e) {
@@ -514,7 +545,49 @@ async function refreshViews() {
   }
 }
 
-async function loadAll() { await refreshViews(); showApp(); }
+// --- wiring ---
+document.getElementById("backup-create-btn").addEventListener("click", async () => {
+  try {
+    await apiPost("/admin/backups", {});
+    showStatus("Verified backup created.");
+    await refreshAll();
+  } catch (e) { showStatus(e.message, "err"); }
+});
+document.getElementById("back-btn").addEventListener("click", () => { closeDevice(); });
+document.getElementById("start-live").addEventListener("click", () => { if (state.selectedId) startLive(state.selectedId); });
+document.getElementById("stop-live").addEventListener("click", () => { if (state.selectedId) stopLive(state.selectedId); });
+document.getElementById("fetch-once").addEventListener("click", () => { if (state.selectedId) fetchOnce(state.selectedId); });
+document.getElementById("usage-refresh").addEventListener("click", async () => {
+  if (!state.selectedId) return;
+  try {
+    const usage = await apiGet("/admin/devices/" + encodeURIComponent(state.selectedId) + "/usage");
+    renderUsageTab(usage);
+    showStatus("Usage refreshed.");
+  } catch (e) { showStatus(e.message, "err"); }
+});
+
+document.querySelectorAll("#filter-pills .filter").forEach((b) => {
+  b.addEventListener("click", () => {
+    document.querySelectorAll("#filter-pills .filter").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.filter = b.dataset.filter;
+    renderDevices(state.devices);
+  });
+});
+document.getElementById("device-search").addEventListener("input", (e) => {
+  state.query = e.target.value;
+  renderDevices(state.devices);
+});
+
+document.querySelectorAll("#tab-bar .tab").forEach((t) => {
+  t.addEventListener("click", () => activateTab(t.dataset.tab));
+});
+
+window.addEventListener("hashchange", () => {
+  const m = location.hash.match(/^#dev\/(.+)$/);
+  if (m) { if (state.selectedId !== decodeURIComponent(m[1])) openDevice(decodeURIComponent(m[1])); }
+  else if (state.selectedId) closeDevice();
+});
 
 // --- login/logout ---
 document.getElementById("login-form").addEventListener("submit", async (ev) => {
@@ -536,7 +609,8 @@ document.getElementById("login-form").addEventListener("submit", async (ev) => {
     if (data.token) {
       setToken(data.token);
       document.getElementById("password").value = "";
-      await loadAll();
+      await refreshAll();
+      showApp();
     }
   } catch (e) {
     msg.textContent = "Network error.";
@@ -545,12 +619,13 @@ document.getElementById("login-form").addEventListener("submit", async (ev) => {
 
 document.getElementById("logout-btn").addEventListener("click", () => {
   clearToken();
+  if (state.liveTimer) { clearInterval(state.liveTimer); state.liveTimer = null; }
   showLogin("Logged out.");
 });
 
 window.addEventListener("DOMContentLoaded", () => {
   if (getToken()) {
-    loadAll().catch(() => {});
+    refreshAll().then(() => showApp()).catch(() => showLogin(""));
   } else {
     showLogin("");
   }
