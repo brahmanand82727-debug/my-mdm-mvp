@@ -179,7 +179,26 @@ main {
 .device-header .dh-name { font-size: 1.35rem; font-weight: 700; letter-spacing: -0.02em; }
 .device-header .dh-sub { color: var(--muted); font-size: 0.85rem; }
 .device-header .dh-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.5rem 1.25rem; }
-.device-header .dh-meta .kv { border: none; padding: 0.2rem 0; }
+.device-header .dh-meta .kv {
+  border: none;
+  padding: 0.25rem 0;
+  display: block;
+}
+.device-header .dh-meta .kv .k {
+  display: block;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.device-header .dh-meta .kv .v {
+  display: block;
+  font-weight: 650;
+  font-size: 0.95rem;
+  margin-top: 0.1rem;
+  overflow-wrap: anywhere;
+}
 .quick-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .tab-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

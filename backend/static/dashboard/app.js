@@ -104,6 +104,28 @@ function mapsLink(lat, lng) {
   if (lat === undefined || lng === undefined) return null;
   return "https://maps.google.com/?q=" + lat + "," + lng;
 }
+// Format a location timestamp (ms epoch number or ISO string) as local
+// Asia/Kolkata "YYYY-MM-DD HH:mm:ss". Handles numeric ms and ISO strings.
+function fmtTs(ts) {
+  if (ts === undefined || ts === null || ts === "") return "\u2014";
+  let d;
+  if (typeof ts === "number" || /^\d{10,13}$/.test(String(ts))) {
+    const n = Number(ts);
+    d = new Date(n > 1e11 ? n : n * 1000);
+  } else {
+    d = new Date(String(ts).replace(" ", "T"));
+  }
+  if (isNaN(d.getTime())) return String(ts);
+  try {
+    return d.toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    }).replace(/\u200e/g, "").replace(/\u200f/g, "").replace(/\s+/g, " ");
+  } catch (e) {
+    return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  }
+}
+
 
 // --- confirmation modal (DOM-built, no inline JS) ---
 let modalAction = null;
@@ -386,7 +408,7 @@ async function renderLiveTab(locs) {
   const tbody = document.createElement("tbody");
   for (const r of rows) {
     const tr = document.createElement("tr");
-    tr.appendChild(el("td", "", (r.timestamp || "").replace("T", " ").slice(0, 19)));
+    tr.appendChild(el("td", "", fmtTs(r.timestamp)));
     tr.appendChild(el("td", "", r.latitude + ", " + r.longitude));
     tr.appendChild(el("td", "", (r.accuracy !== undefined && r.accuracy !== null) ? r.accuracy + " m" : "-"));
     const td = el("td", "");
